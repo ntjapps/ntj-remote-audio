@@ -126,3 +126,31 @@ fn reports_follow_the_address_of_the_sender() {
         }
     });
 }
+
+#[test]
+fn an_output_that_runs_empty_is_a_dropout_on_both_pcs() {
+    let (mut player, mut monitor) = network::receive(0).unwrap();
+    let to = SocketAddr::from((Ipv4Addr::LOCALHOST, monitor.port()));
+    let mut sender = Sender::new(Settings::default(), 7).unwrap();
+    let (mut transmitter, mut listener) = network::transmit(to, 7).unwrap();
+    let mut events = Vec::new();
+    let mut out = [0.0; 960];
+    let mut broken = false;
+    every_block(5, |n| {
+        sender.push(&[0.1; 960], 0, |packet| transmitter.send(packet));
+        // Every 100 ms the device finds 15 ms too little.
+        if n > 100 && n % 10 == 0 {
+            player.output_ran_empty(720);
+        }
+        player.fill(&mut out);
+        if n % 10 == 0 {
+            monitor.poll(|event| events.push(event));
+            broken |= matches!(listener.remote(), Remote::Answer(report) if report.link == Link::Broken);
+        }
+    });
+    assert_eq!(monitor.link(), Link::Broken);
+    assert!(broken, "the sender does not hear of it");
+    let told = |event: &Event| matches!(event, Event::Dropout { cause: Cause::OutputPaused, frames: 2.., .. });
+    assert!(events.iter().any(told), "{events:?}");
+    assert!(!events.contains(&Event::CameLate), "{events:?}");
+}

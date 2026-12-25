@@ -357,10 +357,7 @@ fn tell_news(
         log.line(&match &new {
             News::Opened { block_ms } => format!("The sound device works, with blocks of {block_ms:.1} ms"),
             News::Failed(error) => format!("SOUND DEVICE FAILED, trying again: {error}"),
-            News::RanEmpty(times) => {
-                format!("DROPOUT: this PC was too slow to play the sound, {times} times since the start")
-            }
-            News::SmallBlocksFailed => "This PC cannot keep up with small blocks; using normal ones".to_owned(),
+            News::SmallBlocksFailed => "Small blocks do not work well on this PC; using normal ones".to_owned(),
         });
         *last = Some(new);
     }
@@ -544,6 +541,7 @@ fn watch_sender(
     let start = Instant::now();
     let mut next_status = start + STATUS_EVERY;
     let (mut shown, mut failed) = (None, 0);
+    let (mut gaps, mut tell_gaps) = (0, start);
     while !has_ended(end) {
         std::thread::sleep(Duration::from_millis(100));
         also(log);
@@ -558,6 +556,12 @@ fn watch_sender(
                 None => "NO SOUND: the sound PC does not answer".to_owned(),
                 Some(link) => format!("Sound PC: {}", describe(link)),
             });
+        }
+        let new_gaps = status.gaps.load(Ordering::Relaxed);
+        if new_gaps > gaps && Instant::now() >= tell_gaps {
+            log.line(&format!("DROPOUT: the sound device of this PC lost sound, {} times", new_gaps - gaps));
+            gaps = new_gaps;
+            tell_gaps = Instant::now() + STATUS_EVERY;
         }
         if Instant::now() >= next_status {
             next_status += STATUS_EVERY;

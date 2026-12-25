@@ -173,6 +173,12 @@ pub struct Player {
 }
 
 impl Player {
+    /// The sound device had nothing to play for about so many samples: an audible gap. It counts like missing sound.
+    pub fn output_ran_empty(&mut self, samples: u32) {
+        self.output_gaps += 1;
+        self.receiver.output_ran_empty(samples);
+    }
+
     /// Fills one block of the sound device, interleaved stereo at 48 kHz.
     pub fn fill(&mut self, out: &mut [f32]) {
         let now = Instant::now();

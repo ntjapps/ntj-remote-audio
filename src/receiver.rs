@@ -353,6 +353,13 @@ impl<D: Decoder> Receiver<D> {
         };
     }
 
+    /// The sound device had nothing to play for so many samples, although sound was here.
+    pub fn output_ran_empty(&mut self, samples: u32) {
+        let samples = samples.min(SAMPLE_RATE);
+        self.window_missing = self.window_missing.saturating_add(samples);
+        self.counters.missing += u64::from(samples.div_ceil(self.frame_samples as u32));
+    }
+
     fn finish_window(&mut self, now: u64) {
         let elapsed = now.saturating_sub(self.window_start);
         if elapsed < WINDOW_NS {

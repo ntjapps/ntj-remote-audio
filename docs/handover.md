@@ -18,7 +18,7 @@ Steps 1 to 3 are done, step 4 is written but not proven on a real sound device. 
 | `src/codec.rs` | Decoding: Opus and uncompressed |
 | `src/network.rs` | UDP, threads, dropouts with their cause, state of the other PC |
 | `src/report.rs` | What the receiver tells the sender |
-| `src/device.rs` | Around sound devices, for every system: channels, silence when no sound comes, status values |
+| `src/device.rs` | Around sound devices, for every system: channels, output buffer level, silence when no sound comes, status values |
 | `src/windows_sound.rs` | Windows: playback, and capture of what an output plays; opens a lost device again |
 | `src/windows.rs` | Windows: process settings, and the check that measures the sound devices |
 | `src/main.rs` | Menu and command line; `--tone` and `--simulate` work without sound devices |
@@ -39,7 +39,8 @@ Full events of four hours, about a minute: `cargo test --release -- --ignored`.
 - Target: 20 to 30 ms. About 10 ms is not realistic with normal Windows sound; see the design. Not known: the smallest loopback block on the real PC.
 - Tested under Wine with a virtual sound card: playback works, and the capture code gave a clean tone when it read an input instead of an
   output (Wine cannot capture an output). Playback had a gap about every 20 s there, with any buffer size; probably Wine, not proven.
-  **Never tested: real Windows devices, capture of an output, small blocks, a device that disappears on Windows.**
+  When the sound system was stopped and started again, both sides told it and came back alone.
+  **Never tested: real Windows devices, capture of an output, small blocks.**
 - Repeats cover short losses. No program can cover a network that stays full.
 
 ## Order of work

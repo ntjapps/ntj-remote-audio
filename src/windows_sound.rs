@@ -2,7 +2,7 @@
 //!
 //! When a device disappears or fails, the same device is opened again and again. Another one is never chosen silently.
 
-use crate::device::{Source, SourceStatus, from_stereo, to_stereo};
+use crate::device::{OutputLevel, Source, SourceStatus, from_stereo, lost_by_time, to_stereo};
 use crate::network::Player;
 use crate::windows::{Result, SoundPriority, milliseconds, open};
 use crate::{CHANNELS, SAMPLE_RATE};
@@ -15,12 +15,12 @@ use wasapi::{AudioClient, Direction, SampleType, StreamMode, TimingMode, WaveFor
 
 /// Pause before a device is opened again.
 const RETRY: Duration = Duration::from_millis(500);
-/// Sound kept in the output beyond one block (3 ms), for wake-ups that come late.
-const RESERVE: u32 = SAMPLE_RATE * 3 / 1000;
-/// At most one message about empty buffers in this time.
-const TELL_EMPTY_EVERY: Duration = Duration::from_secs(10);
-/// So many empty buffers in one minute are too many.
-const MANY_EMPTY: u32 = 5;
+/// After so many gaps with a full buffer, small blocks are too small for this PC.
+const MANY_GAPS: u32 = 3;
+/// A device that fails sooner than this after a start with small blocks may not work with them.
+const SOON: Duration = Duration::from_secs(10);
+/// A capture without sound for this long has failed: the silent stream alone gives sound all the time.
+const CAPTURE_STALLED: Duration = Duration::from_secs(2);
 /// The device must answer within this time.
 const ANSWER_MS: u32 = 200;
 /// The buffer for capture (200 ms). It does not add delay: all sound is read at once.
@@ -33,9 +33,7 @@ pub enum News {
     Opened { block_ms: f64 },
     /// It failed. It will be tried again.
     Failed(String),
-    /// The output had no sound left, so there was an audible gap. The number of times since it was opened.
-    RanEmpty(u32),
-    /// It could not keep up with small blocks and changes to normal ones.
+    /// Small blocks do not work well here, so it changes to normal ones.
     SmallBlocksFailed,
 }
 
@@ -44,6 +42,7 @@ struct Opened {
     client: AudioClient,
     format: WaveFormat,
     block: u32,
+    small: bool,
 }
 
 /// True if the format of the device can be used as it is.
@@ -70,7 +69,7 @@ fn open_output(id: &str, small: bool) -> Result<Opened> {
     let mode = StreamMode::EventsShared { autoconvert: convert, buffer_duration_hns: normal };
     client.initialize_client(&format, Direction::Render, mode, None)?;
     let block = (normal * i64::from(SAMPLE_RATE) / 10_000_000).clamp(1, 48_000) as u32;
-    Ok(Opened { client, format, block })
+    Ok(Opened { client, format, block, small: false })
 }
 
 fn open_small_output(id: &str) -> Result<Opened> {
@@ -80,7 +79,7 @@ fn open_small_output(id: &str) -> Result<Opened> {
     }
     let period = client.get_shared_mode_engine_period(&format)?;
     client.initialize_shared_audio_stream(&format, TimingMode::Events, period.min)?;
-    Ok(Opened { client, format, block: period.min })
+    Ok(Opened { client, format, block: period.min, small: period.min < period.default })
 }
 
 /// Plays on its own thread until `stop` is set.
@@ -95,17 +94,24 @@ pub fn play(
         let _ = initialize_mta();
         let _priority = SoundPriority::new();
         let mut small = small;
+        let mut failures = 0;
         while !stop.load(Ordering::Relaxed) {
-            match play_device(&id, small, &mut player, &stop, &news) {
+            let mut small_since = None;
+            match play_device(&id, small, &mut small_since, &mut player, &stop, &news) {
                 Ok(Ended::Stopped) => break,
-                Ok(Ended::TooSlow) => {
-                    small = false;
-                    let _ = news.send(News::SmallBlocksFailed);
-                }
+                Ok(Ended::TooSlow) => small = false,
                 Err(error) => {
                     let _ = news.send(News::Failed(error.to_string()));
+                    // A device that is gone does not open, and does not count here.
+                    if let Some(since) = small_since {
+                        failures = if since.elapsed() < SOON { failures + 1 } else { 0 };
+                        small = failures < 2;
+                    }
                     std::thread::sleep(RETRY);
                 }
+            }
+            if small_since.is_some() && !small {
+                let _ = news.send(News::SmallBlocksFailed);
             }
         }
     })
@@ -116,14 +122,17 @@ enum Ended {
     TooSlow,
 }
 
+/// `small_since` is set when a stream with small blocks was opened.
 fn play_device(
     id: &str,
     small: bool,
+    small_since: &mut Option<Instant>,
     player: &mut Player,
     stop: &AtomicBool,
     news: &mpsc::Sender<News>,
 ) -> Result<Ended> {
-    let Opened { client, format, block } = open_output(id, small)?;
+    let Opened { client, format, block, small } = open_output(id, small)?;
+    *small_since = small.then(Instant::now);
     let ready = client.set_get_eventhandle()?;
     let buffer = client.get_buffer_size()?;
     let render = client.get_audiorenderclient()?;
@@ -131,17 +140,15 @@ fn play_device(
     let frame_bytes = format.get_blockalign() as usize;
     let mut sound = vec![0.0f32; buffer as usize * CHANNELS];
     let mut bytes = vec![0u8; buffer as usize * frame_bytes];
-    // Less than the whole buffer, which is often two blocks and more: every sample in it is delay.
-    let mut wanted = (block + RESERVE).min(buffer);
+    let mut level = OutputLevel::new(block, buffer);
     // Starts with silence, so that the first blocks do not hurry.
-    render.write_to_device(&bytes[..wanted as usize * frame_bytes], None)?;
+    let mut queued = level.wanted();
+    render.write_to_device(&bytes[..queued as usize * frame_bytes], None)?;
     client.start_stream()?;
-    let _ = news.send(News::Opened { block_ms: milliseconds(block, &format) });
-    let (mut empty, mut minute) = (0, Instant::now());
-    let (mut all_empty, mut told_empty) = (0, 0);
-    let mut next_tell = Instant::now();
+    let in_samples = |time: Duration| time.as_secs_f64() * f64::from(SAMPLE_RATE);
+    // Time of the last wake-up. The first one may take longer, as the device starts.
+    let mut last = None;
     let mut no_answer = 0;
-    let mut last = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if ready.wait_for_event(ANSWER_MS).is_err() {
             no_answer += 1;
@@ -153,36 +160,36 @@ fn play_device(
             continue;
         }
         no_answer = 0;
+        let woken = Instant::now();
         let waiting = client.get_current_padding()?;
-        let since_last = last.elapsed().as_secs_f64() * f64::from(SAMPLE_RATE);
-        last = Instant::now();
-        // If the buffer holds only one block, it is always empty here; then only the time tells.
-        if waiting == 0 && (wanted > block || since_last > 1.5 * f64::from(block)) {
-            // Woken too late. Keep more from now on; the receiver never lowers its delay again either.
-            empty += 1;
-            all_empty += 1;
-            wanted = (wanted + block / 2).min(buffer);
-            if minute.elapsed() > Duration::from_secs(60) {
-                (empty, minute) = (1, Instant::now());
-            }
-            if small && block < SAMPLE_RATE / 100 && wanted == buffer && empty >= MANY_EMPTY {
-                return Ok(Ended::TooSlow);
-            }
+        let mut missing = 0;
+        match last {
+            Some(last) => missing = level.check(queued, waiting, in_samples(woken - last)),
+            None => drop(news.send(News::Opened { block_ms: milliseconds(block, &format) })),
         }
-        if all_empty > told_empty && Instant::now() >= next_tell {
-            let _ = news.send(News::RanEmpty(all_empty));
-            told_empty = all_empty;
-            next_tell = Instant::now() + TELL_EMPTY_EVERY;
-        }
-        let frames = wanted.saturating_sub(waiting) as usize;
+        last = Some(woken);
+        let frames = level.wanted().saturating_sub(waiting) as usize;
         if frames == 0 {
+            queued = waiting;
             continue;
         }
         let sound = &mut sound[..frames * CHANNELS];
         let bytes = &mut bytes[..frames * frame_bytes];
         player.fill(sound);
         from_stereo(sound, channels, bytes);
+        // The device may have come for more while this thread was held up.
+        let left = client.get_current_padding()?;
+        if missing == 0 && waiting > 0 {
+            missing = level.check(waiting, left, in_samples(woken.elapsed()));
+        }
         render.write_to_device(bytes, None)?;
+        queued = left + frames as u32;
+        if missing > 0 {
+            player.output_ran_empty(missing);
+            if small && level.gaps_when_full() >= MANY_GAPS {
+                return Ok(Ended::TooSlow);
+            }
+        }
     }
     client.stop_stream()?;
     Ok(Ended::Stopped)
@@ -210,7 +217,7 @@ pub fn send<S: FnMut(&[u8]) + Send + 'static>(
             let failed = Instant::now();
             while failed.elapsed() < RETRY && !status.stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(10));
-                source.idle(Instant::now(), false);
+                source.idle(Instant::now());
             }
         }
     })
@@ -223,7 +230,7 @@ fn capture_device<S: FnMut(&[u8])>(
     status: &SourceStatus,
     news: &mpsc::Sender<News>,
 ) -> Result<()> {
-    let _silence = Silence::start(id.to_owned(), small)?;
+    let silence = Silence::start(id.to_owned(), small)?;
     let (mut client, format) = open(id)?;
     let convert = !usable(&format);
     let format = if convert { stereo() } else { format };
@@ -240,8 +247,10 @@ fn capture_device<S: FnMut(&[u8])>(
     let (block, _) = client.get_device_period()?;
     let _ = news.send(News::Opened { block_ms: block as f64 / 1e4 });
     status.open.store(true, Ordering::Relaxed);
-    let mut expected = None;
+    // Position after the last packet, its time stamp if it has one, and its length.
+    let mut before: Option<(u64, Option<u64>, u32)> = None;
     let mut last = Instant::now();
+    let mut filling = false;
     while !status.stop.load(Ordering::Relaxed) {
         // Short, so that silence follows quickly when nothing comes.
         let _ = ready.wait_for_event(10);
@@ -253,18 +262,24 @@ fn capture_device<S: FnMut(&[u8])>(
                 break;
             }
             let now = Instant::now();
-            // Positions count samples of the device, so they fit only without conversion.
+            let time = (!info.flags.timestamp_error).then_some(info.timestamp);
             if info.flags.data_discontinuity
-                && !convert
-                && let Some(expected) = expected
+                && let Some((position, earlier, length)) = before
             {
-                let lost = info.index.saturating_sub(expected);
-                if (1..=u64::from(SAMPLE_RATE)).contains(&lost) {
-                    status.gaps.fetch_add(1, Ordering::Relaxed);
+                // Positions count samples of the device, so they fit only without conversion.
+                let lost = match (earlier, time) {
+                    _ if !convert => info.index.saturating_sub(position),
+                    (Some(earlier), Some(time)) => lost_by_time(earlier, length, time),
+                    _ => 0,
+                };
+                if lost <= u64::from(SAMPLE_RATE) {
                     source.gap(lost);
                 }
+                // Counted already when it was filled.
+                status.gaps.fetch_add(u64::from(!filling), Ordering::Relaxed);
             }
-            expected = Some(info.index + u64::from(frames));
+            filling = false;
+            before = Some((info.index + u64::from(frames), time, frames));
             let used = frames as usize * format.get_blockalign() as usize;
             status.add_peak(to_stereo(&bytes[..used], channels, &mut sound));
             source.sound(&sound, now);
@@ -275,7 +290,13 @@ fn capture_device<S: FnMut(&[u8])>(
             any = true;
         }
         if !any {
-            source.idle(Instant::now(), true);
+            if source.idle(Instant::now()) && before.is_some() {
+                filling = true;
+                status.gaps.fetch_add(1, Ordering::Relaxed);
+            }
+            if last.elapsed() > CAPTURE_STALLED || !silence.is_running() {
+                return Err("the output gives no sound, not even silence".into());
+            }
         }
     }
     client.stop_stream()?;
@@ -297,7 +318,7 @@ impl Silence {
             move || {
                 let _ = initialize_mta();
                 let _priority = SoundPriority::new();
-                // If it fails later, the device fails too, and the capture notices.
+                // If it fails later, `is_running` tells.
                 let _ = tell.send(play_silence(&id, small, &stop, &tell).err());
             }
         })?;
@@ -307,6 +328,10 @@ impl Silence {
             Ok(Some(error)) => Err(error),
             Err(_) => Err("the output did not start".into()),
         }
+    }
+
+    fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
     }
 }
 

@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 /// Without sound from the device for this long, silence is sent instead.
 const PATIENCE: Duration = Duration::from_millis(40);
+/// Sound kept in the output beyond one block (3 ms), for wake-ups that come late.
+const RESERVE: u32 = SAMPLE_RATE * 3 / 1000;
 /// Longest gap that is filled in one piece. After more than that the receiver starts anew anyway.
 const LONGEST_FILL: Duration = Duration::from_secs(1);
 
@@ -52,48 +54,101 @@ pub struct Source<S> {
     /// Until this moment, sound or silence was sent.
     covered: Instant,
     silence: Vec<f32>,
-    /// Silence is being sent.
-    filling: bool,
+    /// Silence sent since the last sound, in samples per channel.
+    filled: u64,
 }
 
 impl<S: FnMut(&[u8])> Source<S> {
     pub fn new(sender: Sender, send: S, now: Instant) -> Self {
         let silence = vec![0.0; SAMPLE_RATE as usize / 100 * CHANNELS];
-        Self { sender, send, covered: now, silence, filling: false }
+        Self { sender, send, covered: now, silence, filled: 0 }
     }
 
     /// Sound from the device, interleaved stereo.
     pub fn sound(&mut self, sound: &[f32], now: Instant) {
-        self.filling = false;
+        self.filled = 0;
         self.covered = now;
         self.sender.push(sound, 0, &mut self.send);
     }
 
-    /// The device lost this many samples per channel.
+    /// The device lost this many samples per channel. Call it before the sound that came after them.
     pub fn gap(&mut self, samples: u64) {
-        self.push_silence(samples.min(u64::from(SAMPLE_RATE)) as usize, 0);
+        // A part may have been replaced already.
+        let missing = samples.saturating_sub(self.filled);
+        self.push_silence(missing.min(u64::from(SAMPLE_RATE)) as usize);
     }
 
-    /// Call often while no sound comes. `working` tells whether the device is there.
-    pub fn idle(&mut self, now: Instant, working: bool) {
+    /// Call often while no sound comes from the device, not even silence. Returns true when it begins to fill the gap.
+    pub fn idle(&mut self, now: Instant) -> bool {
         let missing = now.saturating_duration_since(self.covered);
-        if !self.filling && missing < PATIENCE {
-            return;
+        let begins = self.filled == 0;
+        if begins && missing < PATIENCE {
+            return false;
         }
         let missing = missing.min(LONGEST_FILL);
         let samples = (missing.as_secs_f64() * f64::from(SAMPLE_RATE)) as usize;
-        self.filling = true;
+        self.filled += samples as u64;
         self.covered = now;
-        self.push_silence(samples, if working { 0 } else { FLAG_NO_INPUT });
+        self.push_silence(samples);
+        begins
     }
 
-    fn push_silence(&mut self, mut samples: usize, flags: u8) {
+    /// Marked, so that the other PC does not show it as working sound.
+    fn push_silence(&mut self, mut samples: usize) {
         while samples > 0 {
             let part = samples.min(self.silence.len() / CHANNELS);
-            self.sender.push(&self.silence[..part * CHANNELS], flags, &mut self.send);
+            self.sender.push(&self.silence[..part * CHANNELS], FLAG_NO_INPUT, &mut self.send);
             samples -= part;
         }
     }
+}
+
+/// Decides how much sound waits in an output buffer, and notices when the device found too little there.
+///
+/// The device takes whole blocks. All values are in samples per channel.
+pub struct OutputLevel {
+    block: u32,
+    size: u32,
+    wanted: u32,
+    /// Gaps that came although the buffer was full.
+    gaps_when_full: u32,
+}
+
+impl OutputLevel {
+    pub fn new(block: u32, size: u32) -> Self {
+        // Less than the whole buffer, which is often two blocks and more: every sample in it is delay.
+        Self { block: block.max(1), size, wanted: (block + RESERVE).min(size), gaps_when_full: 0 }
+    }
+
+    /// So much should wait after each write.
+    pub fn wanted(&self) -> u32 {
+        self.wanted
+    }
+
+    pub fn gaps_when_full(&self) -> u32 {
+        self.gaps_when_full
+    }
+
+    /// `queued` samples waited `elapsed` samples ago, and `waiting` wait now. Returns about how many were missing.
+    pub fn check(&mut self, queued: u32, waiting: u32, elapsed: f64) -> u32 {
+        if waiting > 0 {
+            return 0;
+        }
+        // An exact number of blocks may have been used up without a gap; then only the time tells.
+        let blocks = f64::from(queued / self.block);
+        let gap = !queued.is_multiple_of(self.block) || elapsed > (blocks + 0.5) * f64::from(self.block);
+        self.gaps_when_full += u32::from(gap && self.wanted == self.size);
+        // Woken too late, or nearly. Keep more from now on; the receiver never lowers its delay again either.
+        self.wanted = (self.wanted + self.block / 2).min(self.size);
+        if gap { (elapsed - f64::from(queued)).max(1.0) as u32 } else { 0 }
+    }
+}
+
+/// Samples lost between two packets of a capture, from their time stamps in 100 ns.
+pub fn lost_by_time(earlier: u64, frames: u32, later: u64) -> u64 {
+    let lost = (later.saturating_sub(earlier) * u64::from(SAMPLE_RATE) / 10_000_000).saturating_sub(u64::from(frames));
+    // Less than 1 ms is only inexact time.
+    if lost < u64::from(SAMPLE_RATE / 1000) { 0 } else { lost }
 }
 
 /// Reads 32-bit float samples of any number of channels as stereo. Channels after the second are left out.
@@ -164,21 +219,51 @@ mod tests {
         let count = || packets.borrow().len();
         let block = [0.1; 960];
         source.sound(&block, at(10));
-        source.idle(at(20), true);
+        assert!(!source.idle(at(20)));
         assert_eq!(count(), 4, "a normal pause between blocks is not filled");
-        source.idle(at(50), true);
+        assert!(source.idle(at(50)));
         assert_eq!(count(), 4 + 16, "40 ms of silence");
-        source.idle(at(60), false);
+        assert!(!source.idle(at(60)), "still the same gap");
         assert_eq!(count(), 4 + 20, "then at once");
-        source.sound(&block, at(70));
-        assert_eq!(count(), 4 + 24);
-        source.idle(at(80), true);
-        assert_eq!(count(), 4 + 24);
-        source.gap(480);
-        assert_eq!(count(), 4 + 28);
-        assert_eq!(packets.borrow().iter().filter(|flags| **flags == FLAG_NO_INPUT).count(), 4);
-        source.idle(at(3_600_000), true);
-        assert_eq!(count(), 4 + 28 + 400, "never more than a second");
+        source.gap(480 * 7);
+        assert_eq!(count(), 4 + 28, "20 ms more were lost than already filled");
+        source.sound(&block, at(80));
+        assert!(!source.idle(at(90)));
+        assert_eq!(count(), 4 + 28 + 4);
+        assert_eq!(packets.borrow().iter().filter(|flags| **flags == FLAG_NO_INPUT).count(), 28);
+        source.idle(at(3_600_000));
+        assert_eq!(count(), 4 + 28 + 4 + 400, "never more than a second");
+    }
+
+    #[test]
+    fn notices_an_empty_output() {
+        // Blocks of 10 ms: 3 ms remain when all is well.
+        let mut level = OutputLevel::new(480, 1440);
+        assert_eq!(level.wanted(), 624);
+        assert_eq!(level.check(624, 144, 480.0), 0);
+        assert_eq!(level.wanted(), 624);
+        assert_eq!(level.check(624, 0, 1000.0), 376, "the second block found only 3 ms");
+        assert_eq!(level.wanted(), 864);
+        assert_eq!(level.check(144, 0, 100.0), 1, "held up between looking and writing");
+        assert_eq!((level.wanted(), level.gaps_when_full()), (1104, 0));
+        // Exactly two blocks: used up without a gap, and with one.
+        let mut level = OutputLevel::new(128, 256);
+        assert_eq!(level.check(256, 0, 270.0), 0);
+        assert_eq!((level.wanted(), level.gaps_when_full()), (256, 0));
+        assert_eq!(level.check(256, 0, 400.0), 144);
+        assert_eq!(level.gaps_when_full(), 1);
+        // Room for one block only: always empty, and still right.
+        let mut level = OutputLevel::new(480, 480);
+        assert_eq!(level.check(480, 0, 490.0), 0);
+        assert_eq!(level.check(480, 0, 960.0), 480);
+    }
+
+    #[test]
+    fn finds_lost_sound_by_time() {
+        assert_eq!(lost_by_time(1_000_000, 480, 1_100_000), 0);
+        assert_eq!(lost_by_time(1_000_000, 480, 1_105_000), 0, "half a millisecond is only inexact");
+        assert_eq!(lost_by_time(1_000_000, 480, 1_300_000), 960);
+        assert_eq!(lost_by_time(1_000_000, 480, 0), 0);
     }
 
     #[test]
