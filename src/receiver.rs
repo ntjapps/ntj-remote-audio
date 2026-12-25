@@ -28,11 +28,17 @@ const START_EXTRA: u32 = 960;
 const MAX_EXCESS: u32 = 2880;
 /// Length of the fade that hides a jump in the sound (5 ms).
 const SMOOTH_SAMPLES: u32 = 240;
+/// How fast the old sound comes to rest while it glides out.
+const GLIDE: f32 = 11.0 / 12.0;
 const WINDOW_NS: u64 = 1_000_000_000;
 /// Without packets, or without calls from the sound device, for this long, the link is down.
 const TIMEOUT_NS: u64 = 500_000_000;
 /// Another sender is accepted when the present one has been silent this long.
 const TAKEOVER_NS: u64 = 200_000_000;
+/// More missing sound than this in one second (100 ms) is told to the user.
+const MANY_MISSING: u32 = SAMPLE_RATE / 10;
+/// What one interruption counts for that: about the shortest silence before the sound starts again (40 ms).
+const INTERRUPTION_SAMPLES: u32 = 1920;
 /// Below this level (-60 dB) the sound counts as silence.
 const SILENCE: f32 = 0.001;
 
@@ -42,7 +48,7 @@ fn fade(left: u32) -> f32 {
     part * part * (3.0 - 2.0 * part)
 }
 
-/// What the user must be told. Only [`Link::Sound`] means that sound is really being played.
+/// What the user must be told. Only [`Link::Sound`] means that sound is played as it should.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Link {
@@ -58,11 +64,13 @@ pub enum Link {
     Silent,
     /// Sound arrives and is played.
     Sound,
+    /// So much is missing that the sound is broken.
+    Broken,
 }
 
 impl Link {
-    pub const ALL: [Self; 6] =
-        [Self::OutputStopped, Self::NoPackets, Self::Buffering, Self::NoInput, Self::Silent, Self::Sound];
+    pub const ALL: [Self; 7] =
+        [Self::OutputStopped, Self::NoPackets, Self::Buffering, Self::NoInput, Self::Silent, Self::Sound, Self::Broken];
 }
 
 /// Counters since the start of the program.
@@ -72,13 +80,15 @@ pub struct Counters {
     pub recovered: u64,
     /// Frames that were missing when they were needed. May be audible.
     pub missing: u64,
-    /// The part of `missing` that did arrive, but too late: the network or the sender was slow.
+    /// The part of `missing` whose own packet did arrive, but too late: the network or the sender was slow. A late repeat
+    /// of a lost packet does not count.
     pub late: u64,
     /// Times that the sound stopped because nothing arrived.
     pub interruptions: u64,
     /// Frames thrown away to get back to a short delay.
     pub skipped: u64,
-    /// Times that the sound jumped ahead while playing, because this PC had stopped taking sound for a while.
+    /// Times that the sound jumped ahead while playing, because too much was waiting: this PC had stopped taking
+    /// sound for a while, or many late packets came at once.
     pub jumps: u64,
     /// Packets that were damaged, or of another version or format.
     pub refused: u64,
@@ -139,6 +149,9 @@ pub struct Receiver<D> {
     last_step: [f32; CHANNELS],
     smooth_next: bool,
     smooth_offset: [f32; CHANNELS],
+    smooth_step: [f32; CHANNELS],
+    /// True: the old sound glides out while the new one comes in. False: only the step between them is hidden.
+    smooth_cross: bool,
     smooth_left: u32,
     /// Samples left of the fade-in after silence.
     fade_left: u32,
@@ -150,6 +163,9 @@ pub struct Receiver<D> {
     window_start: u64,
     window_slack: Option<f64>,
     window_peak: f32,
+    /// Samples that were missing in this window and in the last one.
+    window_missing: u32,
+    last_missing: u32,
 
     last_packet: Option<u64>,
     last_pull: Option<u64>,
@@ -176,6 +192,8 @@ impl<D: Decoder> Receiver<D> {
             last_step: [0.0; CHANNELS],
             smooth_next: false,
             smooth_offset: [0.0; CHANNELS],
+            smooth_step: [0.0; CHANNELS],
+            smooth_cross: false,
             smooth_left: 0,
             fade_left: 0,
             margin: FIRST_MARGIN,
@@ -184,6 +202,8 @@ impl<D: Decoder> Receiver<D> {
             window_start: 0,
             window_slack: None,
             window_peak: 0.0,
+            window_missing: 0,
+            last_missing: 0,
             last_packet: None,
             last_pull: None,
             slack: 0.0,
@@ -241,9 +261,9 @@ impl<D: Decoder> Receiver<D> {
             self.window_slack = Some(self.window_slack.map_or(slack, |least| least.min(slack)));
         }
         for (distance, frame) in packet.frames() {
-            // For a repeat it is known how much earlier it had to come.
+            // How much earlier this frame had to come.
             let behind = u32::from(*distance) * samples;
-            let short = slack.filter(|_| *distance > 0).map_or(0.0, |slack| f64::from(behind) - slack);
+            let short = slack.map_or(0.0, |slack| f64::from(behind) - slack);
             self.store(index - u64::from(*distance), frame, *distance > 0, short.max(0.0) as u32);
         }
     }
@@ -276,15 +296,18 @@ impl<D: Decoder> Receiver<D> {
     }
 
     fn store(&mut self, index: u64, frame: &[u8], repeat: bool, short: u32) {
+        let target = self.target();
         let Some(stream) = &self.stream else { return };
         let place = (index % SLOTS) as usize;
         let slot = &mut self.slots[place];
         if slot.index == index {
             if slot.state == SlotState::Missing {
                 slot.state = SlotState::Played;
-                self.counters.late += 1;
-                // Dropouts are worse than delay: raise it, at most once per second, and never lower it again.
-                if !self.margin_raised {
+                self.counters.late += u64::from(!repeat);
+                // Dropouts are worse than delay: raise it and never lower it again. But first let the clock correction
+                // reach the present target, or the same shortage would be added again every second.
+                let reached = self.slack + f64::from(MARGIN_STEP) >= f64::from(target);
+                if !self.margin_raised && reached {
                     let step = if short > 0 { short + MARGIN_STEP / 2 } else { MARGIN_STEP };
                     self.margin = (self.margin + step.clamp(MARGIN_STEP, MAX_STEP)).min(MAX_MARGIN);
                     self.margin_raised = true;
@@ -342,6 +365,7 @@ impl<D: Decoder> Receiver<D> {
         }
         self.peak = self.window_peak;
         self.window_peak = 0.0;
+        self.last_missing = std::mem::take(&mut self.window_missing);
         self.margin_raised = false;
         self.window_start = now;
     }
@@ -375,6 +399,10 @@ impl<D: Decoder> Receiver<D> {
             self.counters.skipped += level - start_level;
             self.counters.jumps += u64::from(self.state == State::Playing);
             stream.next = stream.highest + 1 - start_level;
+            if self.state == State::Buffering {
+                // Stay silent until the first frame that is really there, instead of an echo of the old sound.
+                self.missing_in_row = HIDDEN_FRAMES;
+            }
             self.state = State::Playing;
             self.smooth_next = true;
         }
@@ -391,11 +419,13 @@ impl<D: Decoder> Receiver<D> {
             out.fill(0.0);
             self.last_sample = [0.0; CHANNELS];
             self.counters.interruptions += 1;
+            self.window_missing += INTERRUPTION_SAMPLES;
             self.stop_playing();
         } else {
             *slot = Slot { index: stream.next, state: SlotState::Missing, length: 0 };
             stream.next += 1;
             self.counters.missing += 1;
+            self.window_missing += stream.frame_samples;
             self.decoder.conceal(out);
             // Full level for one frame, then fade out over the others.
             let level_at =
@@ -416,22 +446,34 @@ impl<D: Decoder> Receiver<D> {
         let out = &mut self.frame[..self.frame_samples * CHANNELS];
         if self.smooth_next {
             self.smooth_next = false;
-            if self.last_sample == [0.0; CHANNELS] {
+            if self.last_sample.iter().all(|value| value.abs() < SILENCE) {
                 self.fade_left = SMOOTH_SAMPLES;
                 self.smooth_left = 0;
             } else {
                 // A fade-in that is under way continues.
                 let level = 1.0 - fade(self.fade_left);
                 self.smooth_left = SMOOTH_SAMPLES;
+                self.smooth_cross = self.missing_in_row == 0;
+                self.smooth_step = self.last_step;
                 // Go on in the direction of the sound; stopping at the last sample would crackle.
-                self.smooth_offset = std::array::from_fn(|n| self.last_sample[n] + self.last_step[n] - out[n] * level);
+                let old: [f32; CHANNELS] = std::array::from_fn(|n| self.last_sample[n] + self.last_step[n]);
+                let new = if self.smooth_cross { 0.0 } else { level };
+                self.smooth_offset = std::array::from_fn(|n| old[n] - out[n] * new);
             }
         }
         for sample in out.as_chunks_mut::<CHANNELS>().0 {
             if self.fade_left > 0 || self.smooth_left > 0 {
-                let (level, rest) = (1.0 - fade(self.fade_left), fade(self.smooth_left));
-                for (value, offset) in sample.iter_mut().zip(self.smooth_offset) {
-                    *value = *value * level + offset * rest;
+                let rest = fade(self.smooth_left);
+                let mut level = 1.0 - fade(self.fade_left);
+                if self.smooth_cross {
+                    level *= 1.0 - rest;
+                }
+                for (n, value) in sample.iter_mut().enumerate() {
+                    *value = *value * level + self.smooth_offset[n] * rest;
+                    if self.smooth_cross {
+                        self.smooth_step[n] *= GLIDE;
+                        self.smooth_offset[n] += self.smooth_step[n];
+                    }
                 }
                 self.fade_left = self.fade_left.saturating_sub(1);
                 self.smooth_left = self.smooth_left.saturating_sub(1);
@@ -452,6 +494,7 @@ impl<D: Decoder> Receiver<D> {
             Some(_) if stopped(self.last_packet) => Link::NoPackets,
             Some(_) if self.state == State::Buffering => Link::Buffering,
             Some(stream) if stream.no_input => Link::NoInput,
+            Some(_) if self.last_missing.max(self.window_missing) > MANY_MISSING => Link::Broken,
             Some(_) if self.peak.max(self.window_peak) < SILENCE => Link::Silent,
             Some(_) => Link::Sound,
         }

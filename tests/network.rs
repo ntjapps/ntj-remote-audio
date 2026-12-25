@@ -1,6 +1,6 @@
 //! Sender and receiver over real UDP on this machine, in real time. Loose limits: test machines can be slow.
 
-use remote_audio::network::{self, Event, Remote, Transmitter};
+use remote_audio::network::{self, Cause, Event, Remote, Transmitter};
 use remote_audio::receiver::Link;
 use remote_audio::sender::{Sender, Settings};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -57,4 +57,72 @@ fn sound_and_reports_go_both_ways() {
     assert_eq!(monitor.link(), Link::OutputStopped);
     assert!(events.contains(&Event::OtherVersion));
     assert!(events.iter().any(|event| matches!(event, Event::Dropout { stopped: true, .. })), "{events:?}");
+}
+
+#[test]
+fn a_loss_that_goes_on_is_told_at_once_and_a_new_sender_hears_of_a_stopped_output() {
+    let (mut player, mut monitor) = network::receive(0).unwrap();
+    // Not the address that the answer comes from.
+    let host = if cfg!(target_os = "macos") { Ipv4Addr::LOCALHOST } else { Ipv4Addr::new(127, 0, 0, 2) };
+    let to = SocketAddr::from((host, monitor.port()));
+    let stream = network::random_stream();
+    let mut sender = Sender::new(Settings::default(), stream).unwrap();
+    let mut transmitter = Transmitter::new(to, stream).unwrap();
+    let device = std::thread::spawn(move || {
+        let mut out = [0.0; 960];
+        every_block(5, |_| player.fill(&mut out));
+    });
+    let mut events = Vec::new();
+    every_block(5, |n| {
+        // 30 ms are lost in every 200 ms.
+        sender.push(&[0.1; 960], 0, |packet| {
+            if n % 20 > 2 {
+                transmitter.send(packet);
+            }
+        });
+        if n % 10 == 0 {
+            monitor.poll(|event| events.push(event));
+        }
+        if n == 100 {
+            assert_ne!(transmitter.remote(), Remote::NoAnswer);
+        }
+    });
+    let told = |event: &Event| matches!(event, Event::Dropout { cause: Cause::Lost | Cause::NothingArrived, .. });
+    assert!(events.iter().any(told), "{events:?}");
+    device.join().unwrap();
+
+    let mut second = Transmitter::new(to, 99).unwrap();
+    let mut sender = Sender::new(Settings::default(), 99).unwrap();
+    every_block(1, |n| {
+        sender.push(&[0.1; 960], 0, |packet| second.send(packet));
+        if n % 10 == 0 {
+            monitor.poll(|_| {});
+        }
+    });
+    let Remote::Answer(report) = second.remote() else { panic!("no answer") };
+    assert_eq!(report.link, Link::OutputStopped);
+}
+
+#[test]
+fn reports_follow_the_address_of_the_sender() {
+    let (mut player, mut monitor) = network::receive(0).unwrap();
+    let to = SocketAddr::from((Ipv4Addr::LOCALHOST, monitor.port()));
+    let mut sender = Sender::new(Settings::default(), 5).unwrap();
+    let mut addresses = [Transmitter::new(to, 5).unwrap(), Transmitter::new(to, 5).unwrap()];
+    let mut out = [0.0; 960];
+    // The second address for two seconds, then the first again. An answer is forgotten after 1.5 seconds.
+    every_block(5, |n| {
+        let now = usize::from((101..=300).contains(&n));
+        sender.push(&[0.1; 960], 0, |packet| addresses[now].send(packet));
+        player.fill(&mut out);
+        if n % 10 == 0 {
+            monitor.poll(|_| {});
+        }
+        if n == 300 || n == 500 {
+            assert!(matches!(addresses[now].remote(), Remote::Answer(_)));
+            assert_eq!(addresses[1 - now].remote(), Remote::NoAnswer);
+        } else {
+            addresses.iter_mut().for_each(|address| _ = address.remote());
+        }
+    });
 }

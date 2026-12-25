@@ -7,31 +7,37 @@ audio only, directly from the sending PC to one receiving PC, no server, low del
 
 ## State
 
-Steps 1 and 2 are done. The design, the owner's answers and the research are in [design.md](design.md).
+Steps 1 to 3 are done. The design, the owner's answers and the research are in [design.md](design.md).
 
 | File | Content |
 |---|---|
 | `src/packet.rs` | Packet format, building and checking packets, repeats |
 | `src/receiver.rs` | Jitter buffer, hiding of missing sound, link state, counters |
 | `src/drift.rs`, `src/resample.rs` | Clock correction |
-| `src/codec.rs` | `Decoder` trait; uncompressed sound only |
+| `src/sender.rs` | Cuts sound into frames, Opus, packets |
+| `src/codec.rs` | Decoding: Opus and uncompressed |
+| `src/network.rs` | UDP, threads, dropouts with their cause, state of the other PC |
+| `src/report.rs` | What the receiver tells the sender |
+| `src/main.rs` | Command line for tests, with a tone and a simulated sound device |
 | `tests/simulation.rs` | Simulated sender, network and sound devices: loss, jitter, stalls, clock drift, delay |
+| `tests/network.rs` | Both sides over real UDP on one machine |
 | `tests/no_allocation.rs` | The receiver never allocates |
 
-No Opus, sockets, sound devices or window yet. The program itself does nothing.
+No sound devices and no window yet. Try it on two PCs: `receive` on one, `send ADDRESS` on the other. It measures the tone and plays nothing.
 Full events of four hours, about a minute: `cargo test --release -- --ignored`.
 
 ## Known and not known
 
-- **The cause of the NDI dropouts has not been measured.** Network loss, two sound cards running at slightly different speeds, or a
-  stalling sender would all explain them. This program is built for all three, except a sender PC that stalls for longer than the buffer.
-- About 10 ms in total is not realistic with normal Windows sound; see the design. Not known: the smallest loopback block on the real PC.
+- **The NDI dropouts come from the network** (owner's test): clean on the same PC, dropouts on another PC. NDI itself floods the network with a
+  picture that nobody uses. Switch it off when this program takes over.
+- Target: 20 to 30 ms. About 10 ms is not realistic with normal Windows sound; see the design. Not known: the smallest loopback block on the real PC.
+- Repeats cover short losses. No program can cover a network that stays full.
 
 ## Order of work
 
 1. ~~Questions and `docs/design.md`.~~
 2. ~~Packet format, jitter buffer and drift correction, tested by simulation.~~
-3. Opus, then a command line sender and receiver with a test tone. Log every dropout with its cause, outside the audio callback.
+3. ~~Opus, then a command line sender and receiver with a test tone. Log every dropout with its cause, outside the audio callback.~~
 4. Windows capture and playback, including devices that disappear and come back. Measure the block sizes first.
 5. Trial on the real PCs for the length of a full event, next to the present setup.
 6. A native Rust window (`egui` suggested), a zip in `build.yml`, and the user's guide in `README.md`.
@@ -41,4 +47,4 @@ A cloud session runs on Linux: it cannot test Windows sound devices. Say so, use
 
 ## Next prompt for the cloud session
 
-> Read CLAUDE.md, docs/handover.md and docs/design.md. Work on a branch from `dev`. Do step 3.
+> Read CLAUDE.md, docs/handover.md and docs/design.md. Work on a branch from `dev`. Do step 4.

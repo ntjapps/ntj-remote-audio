@@ -39,6 +39,8 @@ struct Simulation {
     first_sequence: u32,
     /// Nothing gets through between these seconds: held back and then delivered at once, or lost.
     hold: Option<(f64, f64)>,
+    /// Between these seconds, the first milliseconds of each second are held back.
+    hiccups: Option<(f64, f64, f64)>,
     cut: Option<(f64, f64)>,
     /// The sender starts again at this second.
     restart: Option<f64>,
@@ -52,6 +54,8 @@ struct Simulation {
     lost: u64,
     /// Strongest bend in the sound since the last check. A click gives a high value.
     bend: f32,
+    /// Highest level since the last check.
+    top: f32,
     /// Time from capture until the sound device takes the sound, in ms. Exact up to one period of the tone.
     delay_ms: f64,
 }
@@ -70,6 +74,7 @@ impl Simulation {
             repeats: &[1],
             first_sequence: 0,
             hold: None,
+            hiccups: None,
             cut: None,
             restart: None,
             flags: 0,
@@ -80,6 +85,7 @@ impl Simulation {
             packets: 0,
             lost: 0,
             bend: 0.0,
+            top: 0.0,
             delay_ms: 0.0,
         }
     }
@@ -149,6 +155,12 @@ impl Simulation {
                     if let Some((_, end)) = during(self.hold) {
                         arrival = end * 1e9;
                     }
+                    if let Some((from, to, ms)) = self.hiccups {
+                        let (second, part) = (time / 1e9, time % 1e9);
+                        if second >= from && second < to && part < ms * MS {
+                            arrival = arrival.max(time - part + ms * MS);
+                        }
+                    }
                     network.insert((arrival as u64, self.packets), packet[..length].to_vec());
                 }
             }
@@ -165,11 +177,12 @@ impl Simulation {
             self.delay_ms = (played - turn).rem_euclid(1.0) / self.tone * 1000.0;
             for sample in out.as_chunks::<2>().0 {
                 self.bend = self.bend.max((sample[0] - 2.0 * before + before_that).abs());
+                self.top = self.top.max(sample[0].abs());
                 (before_that, before) = (before, sample[0]);
             }
             if now > next_check * 1e9 {
                 check(self, next_check);
-                self.bend = 0.0;
+                (self.bend, self.top) = (0.0, 0.0);
                 next_check += 1.0;
             }
         }
@@ -377,4 +390,46 @@ fn a_flooded_network_that_drops_whole_blocks() {
     // The repeat in the next packet saves only the last frame of each block.
     assert!(without.missing > lost / 2);
     assert!(with.missing < without.missing / 10, "{with:?}");
+}
+
+#[test]
+fn says_when_the_sound_is_broken() {
+    let mut simulation = Simulation { codec: Codec::Opus, repeats: &[1, 4], loss: 0.8, ..Simulation::new() };
+    simulation.run(30.0, |simulation, second| {
+        if second > 2.0 {
+            assert_ne!(simulation.receiver.link(simulation.now as u64), Link::Sound, "at {second} s");
+        }
+    });
+}
+
+#[test]
+fn a_short_disturbance_adds_only_the_delay_that_it_needs() {
+    let mut simulation = Simulation { hiccups: Some((150.0, 153.0, 18.0)), ..Simulation::new() };
+    let mut first = 0;
+    simulation.run(400.0, |simulation, second| {
+        if second == 200.0 {
+            first = simulation.receiver.counters().missing;
+            simulation.hiccups = Some((300.0, 303.0, 18.0));
+        }
+    });
+    let slack = simulation.receiver.slack_ms();
+    // The second time it is prepared.
+    assert_eq!(simulation.receiver.counters().missing, first);
+    assert!(slack < 22.0, "{slack}");
+}
+
+#[test]
+fn no_echo_and_no_thump_after_a_loss() {
+    for codec in [Codec::Pcm16, Codec::Opus] {
+        for ms in [5.0, 10.0, 20.0, 30.0, 60.0, 100.0] {
+            for phase in 0..5 {
+                let start = 10.0 + f64::from(phase) * 0.0107;
+                let cut = Some((start, start + ms / 1000.0));
+                let mut simulation = Simulation { codec, cut, ..Simulation::new() };
+                let mut top = 0.0f32;
+                simulation.run(12.5, |simulation, _| top = top.max(simulation.top));
+                assert!(top < 0.56, "{codec:?}, {ms} ms: level {top} instead of 0.5");
+            }
+        }
+    }
 }

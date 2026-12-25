@@ -109,6 +109,7 @@ fn describe(link: Link) -> &'static str {
         Link::NoInput => "NO SOUND: the sending PC gets no sound from its sound device",
         Link::Silent => "Connected, but it is silent",
         Link::Sound => "Sound arrives",
+        Link::Broken => "BAD SOUND: much of the sound is missing",
     }
 }
 
@@ -120,7 +121,9 @@ fn describe_dropout(cause: Cause, frames: u64, stopped: bool) -> String {
         Cause::Lost => "packets were lost in the network",
     };
     let end = if stopped { ", then the sound stopped" } else { "" };
-    format!("DROPOUT: {frames} pieces of sound missing{end}. Cause: {cause}")
+    let what =
+        if frames == 0 { "the sound was interrupted".to_owned() } else { format!("{frames} pieces of sound missing") };
+    format!("DROPOUT: {what}{end}. Cause: {cause}")
 }
 
 fn receive(mut options: Options) -> Result<()> {
@@ -168,6 +171,9 @@ fn receive(mut options: Options) -> Result<()> {
             log.line(&match event {
                 Event::Link(link) => describe(link).to_owned(),
                 Event::Dropout { cause, frames, stopped } => describe_dropout(cause, frames, stopped),
+                Event::CameLate => {
+                    "The missing sound arrived late: the sending PC or the network had paused".to_owned()
+                }
                 Event::OtherSender => "WARNING: a second PC sends to this one too. It is ignored".to_owned(),
                 Event::OtherVersion => "WARNING: the sending PC uses another version of this program".to_owned(),
             });
@@ -216,6 +222,7 @@ fn send(mut options: Options) -> Result<()> {
     let mut sound = [0.0; BLOCK * CHANNELS];
     let start = Instant::now();
     let (mut shown, mut failed) = (None, 0);
+    let (mut most_late, mut told_late) = (Duration::ZERO, None::<Instant>);
     for n in 1u32.. {
         let due = start + block_time * n;
         if seconds.is_some_and(|seconds| due > start + Duration::from_secs(seconds)) {
@@ -229,7 +236,11 @@ fn send(mut options: Options) -> Result<()> {
         }
         sender.push(&sound, 0, |packet| transmitter.send(packet));
         if late > Duration::from_millis(20) {
-            log.line(&format!("WARNING: this PC was slow; the sound left {} ms late", late.as_millis()));
+            most_late = most_late.max(late);
+        } else if !most_late.is_zero() && told_late.is_none_or(|last| last.elapsed() > Duration::from_secs(10)) {
+            // One line when it has caught up, not one for each block.
+            log.line(&format!("WARNING: this PC was slow; the sound left up to {} ms late", most_late.as_millis()));
+            (most_late, told_late) = (Duration::ZERO, Some(Instant::now()));
         }
         if n.is_multiple_of(25) {
             let remote = transmitter.remote();

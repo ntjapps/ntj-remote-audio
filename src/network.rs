@@ -29,8 +29,13 @@ const OUTPUT_TIMEOUT: Duration = Duration::from_millis(500);
 const REPORT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// A pause of the sound device that is longer than this, beyond its normal block, is a dropout.
 const OUTPUT_GAP: Duration = Duration::from_millis(30);
+/// Snapshots that can wait for the monitor.
+const SNAPSHOT_RING: usize = 64;
 /// A dropout is over, and its cause known, when nothing more went wrong for this time.
 const DROPOUT_SETTLES: Duration = Duration::from_millis(300);
+/// When it does not end, it is told after this time, and then again after each [`DROPOUT_AGAIN`].
+const DROPOUT_LONGEST: Duration = Duration::from_secs(2);
+const DROPOUT_AGAIN: Duration = Duration::from_secs(10);
 
 struct Arrived {
     time: u64,
@@ -41,6 +46,7 @@ struct Arrived {
 /// State of the player at one moment.
 #[derive(Clone, Copy, Debug)]
 pub struct Snapshot {
+    pub time: Instant,
     pub link: Link,
     pub stream: Option<u32>,
     pub counters: Counters,
@@ -65,7 +71,7 @@ pub fn receive(port: u16) -> io::Result<(Player, Monitor)> {
     let port = socket.local_addr()?.port();
     let answer = socket.try_clone()?;
     let (packets_in, packets) = RingBuffer::new(PACKET_RING);
-    let (snapshots_in, snapshots) = RingBuffer::new(64);
+    let (snapshots_in, snapshots) = RingBuffer::new(SNAPSHOT_RING);
     let shared = Arc::new(Shared::default());
     let epoch = Instant::now();
     let thread = std::thread::Builder::new().name("network".into()).spawn({
@@ -94,6 +100,8 @@ pub fn receive(port: u16) -> io::Result<(Player, Monitor)> {
         settled: (Counters::default(), 0),
         seen: (Counters::default(), 0),
         changed: None,
+        began: None,
+        ongoing: false,
         warned: (0, 0),
         warned_at: None,
     };
@@ -130,10 +138,11 @@ fn receive_packets(socket: &UdpSocket, mut packets: Producer<Arrived>, epoch: In
                 if last != Some(source) {
                     last = Some(source);
                     let mut sources = shared.sources.lock().unwrap_or_else(PoisonError::into_inner);
-                    if !sources.contains(&last) {
-                        sources.rotate_right(1);
-                        sources[0] = last;
-                    }
+                    // One entry for each stream, with its latest address: that changes with cable and Wi-Fi.
+                    let same = |old: &Option<(SocketAddr, u32)>| old.is_some_and(|(_, stream)| stream == packet.stream);
+                    let at = sources.iter().position(same).unwrap_or(sources.len() - 1);
+                    sources[..=at].rotate_right(1);
+                    sources[0] = last;
                 }
             }
             Err(PacketError::WrongVersion(_)) => {
@@ -187,6 +196,7 @@ impl Player {
             self.last_snapshot = Some(now);
             // If nobody reads them, they are of no use.
             let _ = self.snapshots.push(Snapshot {
+                time: now,
                 link: self.receiver.link(time),
                 stream: self.receiver.stream(),
                 counters: self.receiver.counters(),
@@ -222,6 +232,8 @@ pub enum Event {
         frames: u64,
         stopped: bool,
     },
+    /// Sound that was told as missing arrived after all: the sending PC or the network had paused.
+    CameLate,
     /// Another PC sends to this one too. It is ignored.
     OtherSender,
     /// Packets of another version of the program arrive.
@@ -235,7 +247,7 @@ pub struct Monitor {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     snapshots: Consumer<Snapshot>,
-    latest: Option<(Instant, Snapshot)>,
+    latest: Option<Snapshot>,
     reported: Option<Instant>,
     link: Link,
     first: bool,
@@ -243,6 +255,10 @@ pub struct Monitor {
     settled: (Counters, u64),
     seen: (Counters, u64),
     changed: Option<Instant>,
+    /// First change that was not told.
+    began: Option<Instant>,
+    /// The last dropout was told before it ended.
+    ongoing: bool,
     /// Packets of other senders and versions that were told.
     warned: (u64, u64),
     warned_at: Option<Instant>,
@@ -258,17 +274,22 @@ impl Monitor {
     }
 
     pub fn latest(&self) -> Option<Snapshot> {
-        self.latest.map(|(_, snapshot)| snapshot)
+        self.latest
     }
 
     /// Call about ten times per second. Calls `tell` for everything new.
     pub fn poll(&mut self, mut tell: impl FnMut(Event)) {
         let now = Instant::now();
+        // After a long pause of the monitor the ring holds only old snapshots: judge at the next call.
+        let missed_some = self.snapshots.slots() == SNAPSHOT_RING;
         while let Ok(snapshot) = self.snapshots.pop() {
-            self.latest = Some((now, snapshot));
+            self.latest = Some(snapshot);
+        }
+        if missed_some {
+            return;
         }
         let link = match self.latest {
-            Some((time, snapshot)) if now.duration_since(time) < OUTPUT_TIMEOUT => snapshot.link,
+            Some(snapshot) if now.saturating_duration_since(snapshot.time) < OUTPUT_TIMEOUT => snapshot.link,
             _ => Link::OutputStopped,
         };
         if link != self.link || self.first {
@@ -276,13 +297,13 @@ impl Monitor {
             self.link = link;
             tell(Event::Link(link));
         }
-        if let Some((_, snapshot)) = self.latest {
+        if let Some(snapshot) = self.latest {
             self.find_dropouts(now, snapshot, &mut tell);
             self.warn(now, snapshot, &mut tell);
-            if self.reported.is_none_or(|last| now.duration_since(last) >= REPORT_EVERY) {
-                self.reported = Some(now);
-                self.report(snapshot);
-            }
+        }
+        if self.reported.is_none_or(|last| now.duration_since(last) >= REPORT_EVERY) {
+            self.reported = Some(now);
+            self.report();
         }
     }
 
@@ -291,20 +312,32 @@ impl Monitor {
         let audible = |(c, gaps): &(Counters, u64)| (c.missing, c.late, c.interruptions, c.jumps, *gaps);
         if audible(&(counters, gaps)) != audible(&self.seen) {
             self.changed = Some(now);
+            self.began.get_or_insert(now);
         }
         self.seen = (counters, gaps);
         // Late packets show the cause only after the dropout, so wait a little.
-        if self.changed.is_some_and(|changed| now.duration_since(changed) >= DROPOUT_SETTLES) {
-            self.changed = None;
+        let quiet = self.changed.is_some_and(|changed| now.duration_since(changed) >= DROPOUT_SETTLES);
+        let longest = if self.ongoing { DROPOUT_AGAIN } else { DROPOUT_LONGEST };
+        if quiet || self.began.is_some_and(|began| now.duration_since(began) >= longest) {
+            (self.changed, self.began) = (None, None);
+            self.ongoing = !quiet;
             let (before, gaps_before) = std::mem::replace(&mut self.settled, self.seen);
             let missing = counters.missing - before.missing;
             let late = counters.late - before.late;
-            let stopped = counters.interruptions > before.interruptions;
-            let cause = if gaps > gaps_before || counters.jumps > before.jumps {
+            let stops = counters.interruptions - before.interruptions;
+            let stopped = stops > 0;
+            let paused = gaps > gaps_before;
+            if missing == 0 && !stopped && !paused {
+                // What was told as missing before has come after all.
+                tell(Event::CameLate);
+                return;
+            }
+            let cause = if paused {
                 Cause::OutputPaused
-            } else if late * 2 >= missing.max(1) {
+            } else if late * 2 >= missing || counters.jumps > before.jumps {
                 Cause::Late
-            } else if stopped {
+            } else if stops * 8 >= missing {
+                // Each stop begins with 4 hidden frames. Many more than that means that single packets were lost.
                 Cause::NothingArrived
             } else {
                 Cause::Lost
@@ -314,39 +347,41 @@ impl Monitor {
     }
 
     fn warn(&mut self, now: Instant, snapshot: Snapshot, tell: &mut impl FnMut(Event)) {
+        let counts = (snapshot.counters.other_sender, self.shared.other_version.load(Ordering::Relaxed));
+        let before = std::mem::replace(&mut self.warned, counts);
         // At most once per 10 seconds: this can go on for hours.
-        if self.warned_at.is_some_and(|last| now.duration_since(last) < Duration::from_secs(10)) {
+        if counts == before || self.warned_at.is_some_and(|last| now.duration_since(last) < Duration::from_secs(10)) {
             return;
         }
-        let counts = (snapshot.counters.other_sender, self.shared.other_version.load(Ordering::Relaxed));
-        if counts.0 > self.warned.0 {
+        self.warned_at = Some(now);
+        if counts.0 > before.0 {
             tell(Event::OtherSender);
         }
-        if counts.1 > self.warned.1 {
+        if counts.1 > before.1 {
             tell(Event::OtherVersion);
-        }
-        if counts != self.warned {
-            self.warned = counts;
-            self.warned_at = Some(now);
         }
     }
 
-    fn report(&self, snapshot: Snapshot) {
+    fn report(&self) {
         let sources = *self.shared.sources.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((to, stream)) = sources.into_iter().flatten().find(|(_, stream)| Some(*stream) == snapshot.stream)
-        else {
-            return;
-        };
-        let report = Report {
-            link: self.link,
-            stream,
-            missing: snapshot.counters.missing as u32,
-            interruptions: snapshot.counters.interruptions as u32,
-            slack_ms: snapshot.slack_ms as f32,
-            peak: snapshot.peak,
-        };
-        // If it does not arrive, the sender notices.
-        let _ = self.socket.send_to(&report.write(), to);
+        let playing = self.latest.and_then(|snapshot| snapshot.stream);
+        let counters = self.latest.map(|snapshot| snapshot.counters).unwrap_or_default();
+        for (to, stream) in sources.into_iter().flatten() {
+            // A stopped output does not know of new senders, but it concerns them all.
+            if Some(stream) != playing && self.link != Link::OutputStopped {
+                continue;
+            }
+            let report = Report {
+                link: self.link,
+                stream,
+                missing: counters.missing as u32,
+                interruptions: counters.interruptions as u32,
+                slack_ms: self.latest.map_or(0.0, |snapshot| snapshot.slack_ms as f32),
+                peak: self.latest.map_or(0.0, |snapshot| snapshot.peak),
+            };
+            // If it does not arrive, the sender notices.
+            let _ = self.socket.send_to(&report.write(), to);
+        }
     }
 }
 
@@ -411,8 +446,9 @@ impl Transmitter {
         for _ in 0..32 {
             match self.socket.recv_from(&mut buffer) {
                 Ok((length, from)) => {
+                    // A PC with two addresses may answer from the other one. The random stream number is enough.
                     if let Ok(report) = Report::parse(&buffer[..length])
-                        && from == self.to
+                        && from.port() == self.to.port()
                         && report.stream == self.stream
                     {
                         self.last_report = Some((Instant::now(), report));
