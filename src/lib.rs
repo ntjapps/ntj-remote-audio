@@ -1,3 +1,15 @@
-//! Sends the sound of one Windows PC to others on the same network, at very low bandwidth.
+//! Sends the sound of one PC straight to another on the same network, with little delay and little bandwidth.
 //!
-//! Only the project setup so far. The design is in `docs/design.md`, the order of work in `docs/handover.md`.
+//! So far only the parts that need no sound device: packets, jitter buffer and clock correction. The design is in
+//! `docs/design.md`, the order of work in `docs/handover.md`.
+
+pub mod codec;
+pub mod drift;
+pub mod packet;
+pub mod receiver;
+pub mod resample;
+
+/// Samples per second, everywhere in the program.
+pub const SAMPLE_RATE: u32 = 48_000;
+/// Stereo. Audio buffers are interleaved: left, right, left, right.
+pub const CHANNELS: usize = 2;

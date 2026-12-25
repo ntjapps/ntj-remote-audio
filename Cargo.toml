@@ -3,7 +3,7 @@ name = "ntj-remote-audio"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Sends the sound of one Windows PC to others on the same network, at very low bandwidth"
+description = "Sends the sound of one PC straight to another on the same network, with little delay and bandwidth"
 license = "Apache-2.0"
 repository = "https://github.com/ntjapps/ntj-remote-audio"
 readme = "README.md"
@@ -13,6 +13,10 @@ publish = false
 name = "remote_audio"
 
 [dependencies]
+
+# The simulations play many minutes of sound.
+[profile.test]
+opt-level = 2
 
 [profile.release]
 lto = "thin"
