@@ -40,7 +40,8 @@ jobs:
       - name: Test
         if: ${{ !cancelled() }}
         run: cargo test --locked --workspace --no-fail-fast
-      # The build machines have no sound device: this only shows that the program starts and says so.
+      # The build machines have no sound device: this only shows that the program says so,
+      # and that its window opens.
       - name: Windows program
         if: runner.os == 'Windows'
         shell: pwsh
@@ -49,8 +50,16 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/ntj-remote-audio.exe, LICENSE dist
-          dist/ntj-remote-audio.exe check --seconds 1
-          exit $LASTEXITCODE
+          # A program with a window does not hold up the shell, so wait for it.
+          foreach ($arguments in 'check --seconds 1', 'window --seconds 5') {
+            $run = Start-Process dist/ntj-remote-audio.exe $arguments -PassThru -NoNewWindow `
+              -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+            $null = $run.Handle
+            if (-not $run.WaitForExit(60000)) { $run.Kill(); throw "'$arguments' did not end" }
+            Get-Content out.txt, err.txt
+            if ($run.ExitCode) { throw "'$arguments' failed" }
+          }
+          Remove-Item dist/*.txt
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

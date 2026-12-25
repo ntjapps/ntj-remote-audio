@@ -1,7 +1,8 @@
 //! Sends the sound of one PC straight to another on the same network, with little delay and little bandwidth.
 //!
 //! [`sender`] and [`receiver`] know nothing of sockets or sound devices. [`network`] connects them to UDP, and
-//! `windows_sound` to the sound devices of Windows. The window, macOS and Linux are still missing. The design is in `docs/design.md`, the order of work in `docs/handover.md`.
+//! `windows_sound` to the sound devices of Windows. [`session`]
+//! runs all of it for the window and the command line. macOS and Linux sound devices are still missing. The design is in `docs/design.md`, the order of work in `docs/handover.md`.
 
 pub mod codec;
 pub mod device;
@@ -12,6 +13,8 @@ pub mod receiver;
 pub mod report;
 pub mod resample;
 pub mod sender;
+pub mod session;
+pub mod settings;
 pub mod statistics;
 #[cfg(windows)]
 pub mod windows;

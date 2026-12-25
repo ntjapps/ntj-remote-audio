@@ -21,12 +21,15 @@ Steps 1 to 3 are done, step 4 is written but not proven on a real sound device. 
 | `src/device.rs` | Around sound devices, for every system: channels, output buffer level, silence when no sound comes, status values |
 | `src/windows_sound.rs` | Windows: playback, and capture of what an output plays; opens a lost device again |
 | `src/windows.rs` | Windows: process settings, and the check that measures the sound devices |
-| `src/main.rs` | Menu and command line; `--tone` and `--simulate` work without sound devices |
+| `src/session.rs` | Runs a whole job on its own threads; status and log for window and command line |
+| `src/settings.rs` | What the window remembers |
+| `src/window.rs` | The window (`eframe`); OpenGL first, Direct3D on Windows if that fails |
+| `src/main.rs` | Start; command line, and a text menu if no window opens; `--tone` and `--simulate` work without sound devices |
 | `tests/simulation.rs` | Simulated sender, network and sound devices: loss, jitter, stalls, clock drift, delay |
 | `tests/network.rs` | Both sides over real UDP on one machine |
 | `tests/no_allocation.rs` | The receiver never allocates |
 
-There is no window yet. On Windows: `receive` on the sound PC, `send ADDRESS` on the ProPresenter PC, or the menu. Without sound devices:
+Without arguments the program opens the window; `--help` lists the commands. Without sound devices (also under "Tests" in the window):
 `receive --simulate` and `send ADDRESS --tone 440`; this measures the tone and plays nothing.
 Full events of four hours, about a minute: `cargo test --release -- --ignored`.
 
@@ -49,9 +52,10 @@ Full events of four hours, about a minute: `cargo test --release -- --ignored`.
 2. ~~Packet format, jitter buffer and drift correction, tested by simulation.~~
 3. ~~Opus, then a command line sender and receiver with a test tone. Log every dropout with its cause, outside the audio callback.~~
 4. Windows capture and playback, including devices that disappear and come back. Written; the owner now tries it on both PCs
-   (menu 1 and 2) and measures the devices (menu 3), and sends back `ntj-remote-audio-log.txt` from both.
+   and measures the devices ("Tests" in the window), and sends back `ntj-remote-audio-log.txt` from both.
 5. Trial on the real PCs for the length of a full event, next to the present setup.
-6. A native Rust window (`egui` suggested), a zip in `build.yml`, and the user's guide in `README.md`.
+6. ~~A native Rust window.~~ Done before the trial, as the owner asked. Tried by mouse under Wine. Left: the user's guide with pictures,
+   start together with Windows, a release with a zip.
 7. macOS and Linux sound devices.
 
 A cloud session runs on Linux: it cannot test Windows sound devices. Say so, use simulated devices, and leave real tests to the owner.

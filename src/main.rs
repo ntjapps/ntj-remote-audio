@@ -1,28 +1,24 @@
-//! Menu and command line. The window comes later.
+//! Starts the window, or the command line when there are arguments. The text menu is for PCs where no window opens.
 
-use remote_audio::device::{Source, SourceStatus};
-use remote_audio::network::{self, Cause, DEFAULT_PORT, Event, Listener, Monitor, Player, Remote, Transmitter};
+// Without this, Windows opens a console next to the window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod window;
+
+use remote_audio::network::DEFAULT_PORT;
 use remote_audio::packet::Codec;
-use remote_audio::receiver::Link;
-use remote_audio::sender::{Sender, Settings};
+use remote_audio::sender::Settings;
+use remote_audio::session::{self, End, Log, Result, Role, Status, listen, resolve};
 use remote_audio::{CHANNELS, SAMPLE_RATE};
-use std::error::Error;
 use std::fs::File;
 use std::io::Write;
-use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
-#[cfg(windows)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
-#[cfg(windows)]
-use std::sync::mpsc;
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const HELP: &str = "\
-Sends the sound of one PC straight to another. Without options it shows a menu.
+Sends the sound of one PC straight to another. Without options it opens a window.
 
   ntj-remote-audio receive [options]            on the sound PC: play what arrives
       --port N          listen on this port (default 47810)
@@ -38,6 +34,9 @@ Sends the sound of one PC straight to another. Without options it shows a menu.
   ntj-remote-audio check [options]              (Windows) measure the sound devices; plays only silence
       --device N
 
+  ntj-remote-audio menu                         the same in text, for a PC where no window opens
+  ntj-remote-audio window [--seconds N]         only opens the window, for tests
+
   Tests without sound devices:
       receive --simulate [--block N] [--wav FILE]
       send ADDRESS --tone HZ
@@ -46,10 +45,13 @@ Sends the sound of one PC straight to another. Without options it shows a menu.
       --seconds N       stop after this time; for check, the time of each part
       --log FILE        add all messages to this file too";
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
 fn main() -> ExitCode {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if !arguments.is_empty() {
+        remote_audio::windows::use_console_of_caller();
+        remote_audio::windows::ignore_clicks_into_console();
+    }
     if arguments.iter().any(|argument| matches!(argument.as_str(), "-h" | "--help" | "help")) {
         println!("{HELP}");
         return ExitCode::SUCCESS;
@@ -59,7 +61,7 @@ fn main() -> ExitCode {
     #[cfg(not(windows))]
     let notes: Vec<String> = Vec::new();
     if arguments.is_empty() {
-        menu(&notes);
+        open_window(notes);
         return ExitCode::SUCCESS;
     }
     notes.iter().for_each(|note| println!("Note: {note}"));
@@ -67,6 +69,11 @@ fn main() -> ExitCode {
         "receive" => receive(Options(arguments)),
         "send" => send(Options(arguments)),
         "check" => check(Options(arguments)),
+        "window" => test_window(Options(arguments)),
+        "menu" => {
+            menu(&notes);
+            Ok(())
+        }
         other => Err(format!("unknown command: {other}. Try --help").into()),
     };
     match result {
@@ -78,18 +85,81 @@ fn main() -> ExitCode {
     }
 }
 
-/// For people who start the program with a double click.
+/// Shows the window. If it cannot open or fails, the sound goes on, with text in a console.
+fn open_window(mut notes: Vec<String>) {
+    let log = log_path();
+    if runs_from_a_temporary_folder() {
+        notes.push("Please unpack the zip file first, and start the program from the new folder.".to_owned());
+    }
+    let running = window::Running::default();
+    let result = window::show(&running, &log, &notes, None);
+    let session = running.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let Err(error) = result else {
+        if let Some(session) = session {
+            session.stop();
+            // The sound device ends properly, but a driver that hangs does not keep the program.
+            let end = Instant::now() + Duration::from_secs(2);
+            while !session.is_finished() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        return;
+    };
+    #[cfg(windows)]
+    {
+        remote_audio::windows::open_console();
+        remote_audio::windows::ignore_clicks_into_console();
+    }
+    println!("The window does not work on this PC: {error}\n");
+    if let Ok(mut file) = open_log(&log) {
+        file.line(&format!("The window does not work: {error}"));
+    }
+    if let Some(session) = session.filter(|session| !session.is_finished()) {
+        println!("The sound goes on. Close this window to stop it.\n");
+        while !session.is_finished() {
+            println!("{}", session.status().state(Instant::now()).1);
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        return;
+    }
+    // The window may have changed how this thread uses Windows, so the menu gets a new one.
+    let _ = std::thread::spawn(move || menu(&notes)).join();
+}
+
+fn test_window(mut options: Options) -> Result<()> {
+    let seconds = options.number::<u64>("--seconds")?.unwrap_or(3);
+    options.finish()?;
+    window::show(&window::Running::default(), &log_path(), &[], Some(Duration::from_secs(seconds)))?;
+    println!("The window works");
+    Ok(())
+}
+
+/// File for messages: next to the program, or where the system allows it.
+fn log_path() -> String {
+    let beside = std::env::current_exe().ok().and_then(|path| path.parent().map(|folder| folder.join(LOG_NAME)));
+    let writable = |path: &PathBuf| File::options().create(true).append(true).open(path).is_ok();
+    beside.filter(writable).unwrap_or_else(|| std::env::temp_dir().join(LOG_NAME)).display().to_string()
+}
+
+fn open_log(path: &str) -> Result<Log> {
+    new_log(Some(path.to_owned()))
+}
+
+/// Writes to the console, and to a file if there is one.
+fn new_log(path: Option<String>) -> Result<Log> {
+    let mut log = Log::new(None, true, Arc::new(Mutex::new(Status::new(Role::Check))));
+    log.write_to(path)?;
+    Ok(log)
+}
+
+/// The same as the window, in text.
 fn menu(notes: &[String]) {
     if runs_from_a_temporary_folder() {
         println!("Please unpack the zip file first. Then start the program from the new folder.");
         ask("Press Enter to close.");
         return;
     }
-    // Next to the program, or where the system allows it.
-    let beside = std::env::current_exe().ok().and_then(|path| path.parent().map(|folder| folder.join(LOG_NAME)));
-    let writable = |path: &PathBuf| File::options().create(true).append(true).open(path).is_ok();
-    let log = beside.filter(writable).unwrap_or_else(|| std::env::temp_dir().join(LOG_NAME));
-    let log = log.display().to_string();
+    let log = log_path();
     println!("Messages are saved in:\n  {log}\n");
     println!("  1  Sound PC: play the sound that arrives. Start this first");
     println!("  2  ProPresenter PC: send the sound of this PC. Start this second\n");
@@ -97,7 +167,7 @@ fn menu(notes: &[String]) {
     println!("  4  Network test without sound devices, sound PC");
     println!("  5  Network test without sound devices, ProPresenter PC\n");
     let write = |line: &str| {
-        if let Ok(mut file) = Log::new(Some(log.clone())) {
+        if let Ok(mut file) = open_log(&log) {
             file.line(line);
         }
     };
@@ -111,7 +181,7 @@ fn menu(notes: &[String]) {
             } else {
                 arguments.push("--simulate".to_owned());
             }
-            match own_address() {
+            match session::own_address() {
                 Some(address) => println!(
                     "\nType this address on the ProPresenter PC: {address}\nIf this PC has more than one network (cable, \
                      Wi-Fi, VPN), use the address of the cable\nto the other PC. The command ipconfig shows them all."
@@ -163,9 +233,8 @@ const LOG_NAME: &str = "ntj-remote-audio-log.txt";
 
 /// Shows the sound outputs and adds the chosen one to the arguments.
 fn ask_for_device(question: &str, arguments: &mut Vec<String>) {
-    #[cfg(windows)]
-    match remote_audio::windows::outputs() {
-        Ok(outputs) => outputs.iter().enumerate().for_each(|(n, name)| println!("  {}  {name}", n + 1)),
+    match session::outputs() {
+        Ok(outputs) => outputs.iter().enumerate().for_each(|(n, output)| println!("  {}  {}", n + 1, output.name)),
         Err(error) => println!("Cannot list the sound outputs: {error}"),
     }
     let device = ask(&format!("{question} (number, or only Enter for the standard output): "));
@@ -182,27 +251,19 @@ fn ask(question: &str) -> String {
     line.trim().to_owned()
 }
 
-/// Address of this PC on its main network. Shown on the screen only, never logged.
-fn own_address() -> Option<std::net::IpAddr> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    // Sends nothing: it only chooses the network. This address is for documentation and belongs to nobody.
-    socket.connect("192.0.2.1:9").ok()?;
-    Some(socket.local_addr().ok()?.ip())
-}
-
-#[cfg(windows)]
 fn check(mut options: Options) -> Result<()> {
     let device = options.number::<usize>("--device")?;
     let seconds = options.number::<u64>("--seconds")?.unwrap_or(8).clamp(1, 600);
-    let mut log = Log::new(options.text("--log")?)?;
+    let mut log = new_log(options.text("--log")?)?;
     options.finish()?;
-    remote_audio::windows::check(device, Duration::from_secs(seconds), &mut |line| log.line(line));
+    let id = device.map(|number| session::find_output(Some(number))).transpose()?.map(|output| output.id);
+    // The log tells what went wrong. A PC without a sound device is a result, not a fault of the check.
+    if let Err(error) = session::check(id, Duration::from_secs(seconds), &mut log)
+        && !cfg!(windows)
+    {
+        return Err(error);
+    }
     Ok(())
-}
-
-#[cfg(not(windows))]
-fn check(_: Options) -> Result<()> {
-    Err("this check is only for Windows".into())
 }
 
 /// Arguments that were not used yet.
@@ -233,53 +294,6 @@ impl Options {
     }
 }
 
-/// Writes messages with the time of day. Never called from the audio callback.
-struct Log(Option<File>);
-
-impl Log {
-    fn new(path: Option<String>) -> Result<Self> {
-        let open = |path: String| {
-            let file = File::options().create(true).append(true).open(&path);
-            file.map_err(|error| format!("cannot write {path}: {error}"))
-        };
-        Ok(Self(path.map(open).transpose()?))
-    }
-
-    fn line(&mut self, text: &str) {
-        let line = format!("{}  {text}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
-        // A closed window or a full disk must not stop the sound.
-        let _ = writeln!(std::io::stdout(), "{line}");
-        if let Some(file) = &mut self.0 {
-            let _ = writeln!(file, "{line}");
-        }
-    }
-}
-
-fn describe(link: Link) -> &'static str {
-    match link {
-        Link::OutputStopped => "NO SOUND: the sound output has stopped",
-        Link::NoPackets => "NO SOUND: nothing arrives from the sending PC",
-        Link::Buffering => "Starting",
-        Link::NoInput => "NO SOUND: the sending PC gets no sound from its sound device",
-        Link::Silent => "Connected, but it is silent",
-        Link::Sound => "Sound arrives",
-        Link::Broken => "BAD SOUND: much of the sound is missing",
-    }
-}
-
-fn describe_dropout(cause: Cause, frames: u64, stopped: bool) -> String {
-    let cause = match cause {
-        Cause::OutputPaused => "this PC paused",
-        Cause::Late => "packets came too late; the sending PC or the network was slow",
-        Cause::NothingArrived => "nothing arrived; the sender closed, or the network was down",
-        Cause::Lost => "packets were lost in the network",
-    };
-    let end = if stopped { ", then the sound stopped" } else { "" };
-    let what =
-        if frames == 0 { "the sound was interrupted".to_owned() } else { format!("{frames} pieces of sound missing") };
-    format!("DROPOUT: {what}{end}. Cause: {cause}")
-}
-
 fn receive(mut options: Options) -> Result<()> {
     let port = options.number("--port")?.unwrap_or(DEFAULT_PORT);
     let simulate = options.flag("--simulate");
@@ -288,7 +302,7 @@ fn receive(mut options: Options) -> Result<()> {
     let device: Option<usize> = options.number("--device")?;
     let small = !options.flag("--normal-blocks");
     let seconds: Option<u64> = options.number("--seconds")?;
-    let mut log = Log::new(options.text("--log")?)?;
+    let mut log = new_log(options.text("--log")?)?;
     options.finish()?;
     if !(32..=4800).contains(&block) {
         return Err("--block must be from 32 to 4800".into());
@@ -297,145 +311,23 @@ fn receive(mut options: Options) -> Result<()> {
         return Err("--wav needs --simulate, and --seconds of at most 600".into());
     }
 
-    let (player, monitor) = network::receive(port).map_err(|error| format!("cannot listen on port {port}: {error}"))?;
-    log.line(&format!("Listening on port {}", monitor.port()));
-    let end = seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+    let (player, monitor) = listen(port, &mut log)?;
+    let end = end_after(seconds);
     if simulate {
-        log.line("Test without a sound device: the sound is measured, not played");
         // Only a file needs the sound afterwards.
         let keep = if wav.is_some() { seconds.unwrap_or(0) as usize * SAMPLE_RATE as usize * CHANNELS } else { 0 };
-        let output = simulate_output(player, block, keep, end)?;
-        watch_receiver(monitor, &mut log, end, |_| {});
-        let saved = output.join().map_err(|_| "the output thread failed")?;
+        let saved = session::play_simulated(player, monitor, block, keep, &mut log, &end)?;
         if let Some(path) = wav {
             write_wav(&path, &saved).map_err(|error| format!("cannot write {path}: {error}"))?;
         }
         return Ok(());
     }
-    play_on_device(player, monitor, device, small, &mut log, end)
+    session::play_on_device(player, monitor, &session::find_output(device)?, small, &mut log, &end)
 }
 
-#[cfg(not(windows))]
-fn play_on_device(_: Player, _: Monitor, _: Option<usize>, _: bool, _: &mut Log, _: Option<Instant>) -> Result<()> {
-    Err("sound devices work only on Windows so far. Add --simulate for a test".into())
+fn end_after(seconds: Option<u64>) -> End {
+    End { at: seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds)), ..End::default() }
 }
-
-#[cfg(windows)]
-fn play_on_device(
-    player: Player,
-    monitor: Monitor,
-    device: Option<usize>,
-    small: bool,
-    log: &mut Log,
-    end: Option<Instant>,
-) -> Result<()> {
-    use remote_audio::{windows, windows_sound};
-    let (name, id) = windows::find_output(device).map_err(|error| format!("no sound output found: {error}"))?;
-    log.line(&format!("Playing on: {name}"));
-    let stop = Arc::new(AtomicBool::new(false));
-    let (tell, news) = mpsc::channel();
-    let thread = windows_sound::play(id, small, player, stop.clone(), tell)?;
-    let mut last = None;
-    watch_receiver(monitor, log, end, |log| tell_news(&news, &mut last, log));
-    stop.store(true, Ordering::Relaxed);
-    thread.join().map_err(|_| "the output thread failed")?;
-    Ok(())
-}
-
-/// Writes news of a sound device, but not the same failure again and again.
-#[cfg(windows)]
-fn tell_news(
-    news: &mpsc::Receiver<remote_audio::windows_sound::News>,
-    last: &mut Option<remote_audio::windows_sound::News>,
-    log: &mut Log,
-) {
-    use remote_audio::windows_sound::News;
-    for new in news.try_iter() {
-        if last.as_ref() == Some(&new) {
-            continue;
-        }
-        log.line(&match &new {
-            News::Opened { block_ms } => format!("The sound device works, with blocks of {block_ms:.1} ms"),
-            News::Failed(error) => format!("SOUND DEVICE FAILED, trying again: {error}"),
-            News::SmallBlocksFailed => "Small blocks do not work well on this PC; using normal ones".to_owned(),
-        });
-        *last = Some(new);
-    }
-}
-
-/// Stands in for the callback of a sound device. Keeps so many of the samples.
-fn simulate_output(
-    mut player: Player,
-    block: usize,
-    keep: usize,
-    end: Option<Instant>,
-) -> std::io::Result<JoinHandle<Vec<f32>>> {
-    std::thread::Builder::new().name("output".into()).spawn(move || {
-        // As a real sound callback has.
-        #[cfg(windows)]
-        let _priority = remote_audio::windows::SoundPriority::new();
-        let start = Instant::now();
-        let mut saved: Vec<f32> = Vec::with_capacity(keep);
-        let mut out = vec![0.0; block * CHANNELS];
-        for n in 1u32.. {
-            if has_ended(end) {
-                break;
-            }
-            sleep_until(start + Duration::from_secs(1) * block as u32 / SAMPLE_RATE * n);
-            player.fill(&mut out);
-            let room = saved.capacity() - saved.len();
-            saved.extend_from_slice(&out[..out.len().min(room)]);
-        }
-        saved
-    })
-}
-
-fn has_ended(end: Option<Instant>) -> bool {
-    end.is_some_and(|end| Instant::now() >= end)
-}
-
-/// Shows and logs the state of the receiver until the end. `also` is called about ten times per second.
-fn watch_receiver(mut monitor: Monitor, log: &mut Log, end: Option<Instant>, mut also: impl FnMut(&mut Log)) {
-    let mut next_status = Instant::now() + STATUS_EVERY;
-    let mut least_slack = f64::INFINITY;
-    while !has_ended(end) {
-        std::thread::sleep(Duration::from_millis(100));
-        also(log);
-        monitor.poll(|event| {
-            log.line(&match event {
-                Event::Link(link) => describe(link).to_owned(),
-                Event::Dropout { cause, frames, stopped } => describe_dropout(cause, frames, stopped),
-                Event::CameLate => {
-                    "The missing sound arrived late: the sending PC or the network had paused".to_owned()
-                }
-                Event::OtherSender => "WARNING: a second PC sends to this one too. It is ignored".to_owned(),
-                Event::OtherVersion => "WARNING: the sending PC uses another version of this program".to_owned(),
-            });
-        });
-        // The worst moment since the last status line, not only the latest second. Zero: nothing measured yet.
-        if let Some(slack) = monitor.latest().map(|now| now.slack_ms).filter(|slack| *slack != 0.0) {
-            least_slack = least_slack.min(slack);
-        }
-        if Instant::now() >= next_status
-            && let Some(now) = monitor.latest()
-        {
-            next_status += STATUS_EVERY;
-            log.line(&format!(
-                "{}. Level {}, at least {} ms to spare, clocks differ by {:.0} ppm, repaired {}, missing {}, stops {}",
-                describe(monitor.link()),
-                decibels(now.peak),
-                if least_slack.is_finite() { format!("{least_slack:.1}") } else { "?".to_owned() },
-                now.clock_difference_ppm,
-                now.counters.recovered,
-                now.counters.missing,
-                now.counters.interruptions,
-            ));
-            least_slack = f64::INFINITY;
-        }
-    }
-}
-
-const STATUS_EVERY: Duration = Duration::from_secs(10);
 
 fn send(mut options: Options) -> Result<()> {
     let tone: Option<f64> = options.number("--tone")?;
@@ -444,158 +336,16 @@ fn send(mut options: Options) -> Result<()> {
     let device: Option<usize> = options.number("--device")?;
     let small = options.flag("--small-capture");
     let seconds: Option<u64> = options.number("--seconds")?;
-    let mut log = Log::new(options.text("--log")?)?;
+    let mut log = new_log(options.text("--log")?)?;
     let address = if options.0.is_empty() { String::new() } else { options.0.remove(0) };
     options.finish()?;
     let to = resolve(&address)?;
-
-    let stream = network::random_stream();
-    let sender = Sender::new(Settings { codec, bit_rate, ..Settings::default() }, stream)?;
-    let (mut transmitter, listener) = network::transmit(to, stream)?;
-    let status = Arc::new(SourceStatus::default());
-    let end = seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
-    if let Some(tone) = tone {
-        log.line("Sending a test tone, not the sound of this PC");
-        let thread = send_tone(tone, sender, transmitter, status.clone())?;
-        watch_sender(listener, &status, &mut log, end, |_| {});
-        thread.join().map_err(|_| "the sending thread failed")?;
-        return Ok(());
+    let settings = Settings { codec, bit_rate, ..Settings::default() };
+    let end = end_after(seconds);
+    match tone {
+        Some(tone) => session::send_tone(to, tone, settings, &mut log, &end),
+        None => session::send_from_device(to, &session::find_output(device)?, small, settings, &mut log, &end),
     }
-    let source = Source::new(sender, move |packet: &[u8]| transmitter.send(packet), Instant::now());
-    send_from_device(source, listener, status, device, small, &mut log, end)
-}
-
-#[cfg(not(windows))]
-fn send_from_device<S: FnMut(&[u8]) + Send + 'static>(
-    _: Source<S>,
-    _: Listener,
-    _: Arc<SourceStatus>,
-    _: Option<usize>,
-    _: bool,
-    _: &mut Log,
-    _: Option<Instant>,
-) -> Result<()> {
-    Err("sound devices work only on Windows so far. Add --tone 440 for a test".into())
-}
-
-#[cfg(windows)]
-fn send_from_device<S: FnMut(&[u8]) + Send + 'static>(
-    source: Source<S>,
-    listener: Listener,
-    status: Arc<SourceStatus>,
-    device: Option<usize>,
-    small: bool,
-    log: &mut Log,
-    end: Option<Instant>,
-) -> Result<()> {
-    use remote_audio::{windows, windows_sound};
-    let (name, id) = windows::find_output(device).map_err(|error| format!("no sound output found: {error}"))?;
-    log.line(&format!("Sending everything that plays on: {name}"));
-    let (tell, news) = mpsc::channel();
-    let thread = windows_sound::send(id, small, source, status.clone(), tell)?;
-    let mut last = None;
-    watch_sender(listener, &status, log, end, |log| tell_news(&news, &mut last, log));
-    thread.join().map_err(|_| "the sending thread failed")?;
-    Ok(())
-}
-
-/// Stands in for a sound device that delivers 10 ms at once.
-fn send_tone(
-    tone: f64,
-    mut sender: Sender,
-    mut transmitter: Transmitter,
-    status: Arc<SourceStatus>,
-) -> std::io::Result<JoinHandle<()>> {
-    const BLOCK: usize = 480;
-    std::thread::Builder::new().name("input".into()).spawn(move || {
-        #[cfg(windows)]
-        let _priority = remote_audio::windows::SoundPriority::new();
-        status.open.store(true, Ordering::Relaxed);
-        let start = Instant::now();
-        let mut sound = [0.0; BLOCK * CHANNELS];
-        for n in 1u32.. {
-            if status.stop.load(Ordering::Relaxed) {
-                break;
-            }
-            let due = start + Duration::from_millis(10) * n;
-            sleep_until(due);
-            status.add_late(due.elapsed());
-            for (at, sample) in sound.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
-                let time = ((n as usize - 1) * BLOCK + at) as f64 / f64::from(SAMPLE_RATE);
-                *sample = [(0.25 * (std::f64::consts::TAU * tone * time).sin()) as f32; CHANNELS];
-            }
-            status.add_peak(0.25);
-            sender.push(&sound, 0, |packet| transmitter.send(packet));
-        }
-    })
-}
-
-/// Shows and logs what the sound PC reports until the end, and then stops the sending thread.
-fn watch_sender(
-    mut listener: Listener,
-    status: &SourceStatus,
-    log: &mut Log,
-    end: Option<Instant>,
-    mut also: impl FnMut(&mut Log),
-) {
-    let start = Instant::now();
-    let mut next_status = start + STATUS_EVERY;
-    let (mut shown, mut failed) = (None, 0);
-    let (mut gaps, mut tell_gaps) = (0, start);
-    while !has_ended(end) {
-        std::thread::sleep(Duration::from_millis(100));
-        also(log);
-        let now = match listener.remote() {
-            Remote::NoAnswer => None,
-            Remote::Answer(report) => Some(report.link),
-        };
-        // The first answer takes a moment.
-        if shown != Some(now) && (now.is_some() || start.elapsed() > Duration::from_secs(1)) {
-            shown = Some(now);
-            log.line(&match now {
-                None => "NO SOUND: the sound PC does not answer".to_owned(),
-                Some(link) => format!("Sound PC: {}", describe(link)),
-            });
-        }
-        let new_gaps = status.gaps.load(Ordering::Relaxed);
-        if new_gaps > gaps && Instant::now() >= tell_gaps {
-            log.line(&format!("DROPOUT: the sound device of this PC lost sound, {} times", new_gaps - gaps));
-            gaps = new_gaps;
-            tell_gaps = Instant::now() + STATUS_EVERY;
-        }
-        if Instant::now() >= next_status {
-            next_status += STATUS_EVERY;
-            let new_failed = listener.failed();
-            let device = if status.open.load(Ordering::Relaxed) { "" } else { "NO SOUND DEVICE. " };
-            log.line(&format!(
-                "{device}Level here {}, longest pause {:.1} ms, sound lost by the device {} times, {} packets could not be sent",
-                decibels(status.take_peak()),
-                status.take_late().as_secs_f64() * 1000.0,
-                status.gaps.load(Ordering::Relaxed),
-                new_failed - failed,
-            ));
-            failed = new_failed;
-        }
-    }
-    status.stop.store(true, Ordering::Relaxed);
-}
-
-fn resolve(address: &str) -> Result<SocketAddr> {
-    if address.is_empty() {
-        return Err("give the address of the sound PC, for example: send 192.0.2.10".into());
-    }
-    let found =
-        if address.contains(':') { address.to_socket_addrs() } else { (address, DEFAULT_PORT).to_socket_addrs() };
-    let found = found.map_err(|error| format!("cannot find {address}: {error}"))?.find(SocketAddr::is_ipv4);
-    found.ok_or_else(|| format!("{address} has no IPv4 address").into())
-}
-
-fn sleep_until(time: Instant) {
-    std::thread::sleep(time.saturating_duration_since(Instant::now()));
-}
-
-fn decibels(level: f32) -> String {
-    if level < 0.001 { "below -60 dB".to_owned() } else { format!("{:.0} dB", 20.0 * level.log10()) }
 }
 
 /// Writes 32-bit float stereo.

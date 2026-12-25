@@ -8,11 +8,11 @@ use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use wasapi::{AudioClient, Device, DeviceEnumerator, Direction, StreamMode, TimingMode, WaveFormat, initialize_mta};
+use wasapi::{AudioClient, DeviceEnumerator, Direction, StreamMode, TimingMode, WaveFormat, initialize_mta};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Console::{
-    CONSOLE_MODE, ENABLE_EXTENDED_FLAGS, ENABLE_QUICK_EDIT_MODE, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
-    SetConsoleMode,
+    ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole, CONSOLE_MODE, ENABLE_EXTENDED_FLAGS, ENABLE_QUICK_EDIT_MODE,
+    GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
@@ -25,6 +25,18 @@ use windows::Win32::System::Threading::{
 use windows::core::w;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+/// Connects to the console that started this program, if there is one: a program with a window has none of its own.
+pub fn use_console_of_caller() {
+    // SAFETY: takes only a number. It fails without harm when there is no such console or one is already there.
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+/// Opens a console window.
+pub fn open_console() {
+    // SAFETY: takes nothing. It fails without harm when there is a console already.
+    let _ = unsafe { AllocConsole() };
+}
 
 /// Keeps the PC awake and at full speed while the program runs. Call on the main thread. Returns what did not work.
 pub fn prepare_process() -> Vec<String> {
@@ -39,7 +51,11 @@ pub fn prepare_process() -> Vec<String> {
     if let Err(error) = result.or_else(|_| forbid_throttling(speed)) {
         problems.push(format!("Windows may slow this program down: {error}"));
     }
-    // A click into the window would otherwise stop the program until a key is pressed. No console: nothing to do.
+    problems
+}
+
+/// A click into a console window stops a program until a key is pressed, unless this is called.
+pub fn ignore_clicks_into_console() {
     // SAFETY: `mode` is valid during the calls, and a wrong handle only makes them fail.
     unsafe {
         let mut mode = CONSOLE_MODE::default();
@@ -49,7 +65,6 @@ pub fn prepare_process() -> Vec<String> {
             let _ = SetConsoleMode(console, (mode & !ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS);
         }
     }
-    problems
 }
 
 fn forbid_throttling(kinds: u32) -> windows::core::Result<()> {
@@ -95,14 +110,17 @@ fn clock() -> u64 {
     (count as i128 * 10_000_000 / i128::from(frequency.max(1))) as u64
 }
 
-/// Names of the sound outputs.
-pub fn outputs() -> Result<Vec<String>> {
+/// Names and permanent identities of the sound outputs. Outputs that do not tell them are left out.
+pub fn outputs() -> Result<Vec<(String, String)>> {
     initialize_mta().ok()?;
-    let mut names = Vec::new();
+    let mut outputs = Vec::new();
     for device in &DeviceEnumerator::new()?.get_device_collection(Direction::Render)? {
-        names.push(device.and_then(|device| device.get_friendlyname()).unwrap_or_else(|error| format!("? ({error})")));
+        let Ok(device) = device else { continue };
+        if let (Ok(name), Ok(id)) = (device.get_friendlyname(), device.get_id()) {
+            outputs.push((name, id));
+        }
     }
-    Ok(names)
+    Ok(outputs)
 }
 
 pub(crate) fn milliseconds(frames: u32, format: &WaveFormat) -> f64 {
@@ -284,35 +302,35 @@ fn with_silence<T>(id: &str, block: Block, work: impl FnOnce() -> T) -> Result<(
     })
 }
 
-/// An output by its number in the list, from 1. None is the standard output.
-fn choose(number: Option<usize>) -> Result<Device> {
-    let devices = DeviceEnumerator::new()?;
-    let Some(number) = number else { return Ok(devices.get_default_device(Direction::Render)?) };
-    let index = number.checked_sub(1).ok_or("the first output has number 1")?;
-    Ok(devices.get_device_collection(Direction::Render)?.get_device_at_index(index as u32)?)
-}
-
-/// Name and permanent identity of an output.
+/// Name and permanent identity of an output, by its number in the list from 1. None is the standard output.
 pub fn find_output(number: Option<usize>) -> Result<(String, String)> {
     initialize_mta().ok()?;
-    let device = choose(number)?;
+    if let Some(number) = number {
+        let index = number.checked_sub(1).ok_or("the first output has number 1")?;
+        return outputs()?.into_iter().nth(index).ok_or_else(|| format!("there is no output number {number}").into());
+    }
+    let device = DeviceEnumerator::new()?.get_default_device(Direction::Render)?;
     Ok((device.get_friendlyname()?, device.get_id()?))
 }
 
-/// Measures an output and writes the result with `tell`. `number` counts from 1; none is the standard output.
-pub fn check(number: Option<usize>, time: Duration, tell: &mut dyn FnMut(&str)) {
+/// Measures an output and writes the result with `tell`. None is the standard output.
+pub fn check(id: Option<String>, time: Duration, tell: &mut dyn FnMut(&str)) -> Result<()> {
     tell(&format!("Sound check, version {}. It plays only silence", env!("CARGO_PKG_VERSION")));
-    if let Err(error) = check_device(number, time, tell) {
+    let result = check_device(id, time, tell);
+    if let Err(error) = &result {
         tell(&format!("The check stopped: {error}"));
     }
     tell("End of the sound check");
+    result
 }
 
-fn check_device(number: Option<usize>, time: Duration, tell: &mut dyn FnMut(&str)) -> Result<()> {
+fn check_device(id: Option<String>, time: Duration, tell: &mut dyn FnMut(&str)) -> Result<()> {
     initialize_mta().ok()?;
-    let device = choose(number).map_err(|error| format!("no sound output found ({error})"))?;
-    let id = device.get_id()?;
-    tell(&format!("Output: {}", device.get_friendlyname()?));
+    let id = match id {
+        Some(id) => id,
+        None => find_output(None).map_err(|error| format!("no sound output found ({error})"))?.1,
+    };
+    tell(&format!("Output: {}", DeviceEnumerator::new()?.get_device(&id)?.get_friendlyname()?));
     match SoundPriority::new() {
         Ok(_) => tell("Priority for sound: yes"),
         Err(error) => tell(&format!("Priority for sound: no ({error})")),

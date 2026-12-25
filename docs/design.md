@@ -85,7 +85,7 @@ The audio callback owns the receiver: it takes the packets that arrived, then de
 - Type check from Linux: `rustup target add x86_64-pc-windows-msvc`, then
   `cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings`.
 
-## Window: suggestion
+## Window
 
 **`eframe`/`egui`.** Checked: active (0.38.1, December 2026), MIT or Apache-2.0 like this project, needs Rust 1.95 as we do, runs on all three systems,
 pure Rust code without a second language, and well suited to live meters.
@@ -99,9 +99,13 @@ pure Rust code without a second language, and well suited to live meters.
 Rules for the window:
 
 - One program and one file for sender and receiver. First choice at start: "Send sound" or "Play sound". Remember it, and start again by itself.
-- One large state in words and colour, level meter, delay, and the last dropout with its time and cause. Everything else under "Details".
-- The window only reads atomic values. It may freeze or fail to open without stopping the sound.
-- Repaint about 10 times per second, not without limit. Compare the `glow` and `wgpu` renderers on the oldest PC.
+- One large state in words and colour, level meter, and the last dropout with its time and cause. Everything else under "Details". The delay is
+  not shown: the program cannot measure what the sound devices add.
+- Green only while sound arrives. A test without sound devices is never green.
+- The window shares a lock only with the watching thread, never with a sound thread. It may freeze or fail without stopping the sound; when it
+  fails, the program goes on in a console.
+- Repaint about 10 times per second, not without limit. OpenGL (`glow`) first. PCs without it, also over remote desktop, get Direct3D 12 (`wgpu`).
+- Closing it while it works asks first.
 
 ## Try first, without this program
 
