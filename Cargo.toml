@@ -13,6 +13,9 @@ publish = false
 name = "remote_audio"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+opusic-c = "1.6"
+rtrb = "0.3"
 
 # The simulations play many minutes of sound.
 [profile.test]

@@ -10,7 +10,7 @@
 //! | 6..8 | Samples per channel in each frame |
 //! | 8..12 | Stream number, new for every start of the sender |
 //! | 12..16 | Sequence number of the newest frame; wraps around |
-//! | 16.. | The frames, newest first: length (2 bytes), then the data |
+//! | 16.. | The frames, newest first: how many frames before the newest (1 byte), length (2 bytes), then the data |
 //!
 //! There is no separate timestamp: every frame has the same length and the sender fills gaps with silence, so the
 //! sequence number gives the exact position in the sound.
@@ -23,13 +23,18 @@ pub const MAX_PACKET_BYTES: usize = 1400;
 pub const MAX_FRAME_BYTES: usize = 1000;
 /// Most frames in one packet: the new one and up to three repeated ones.
 pub const MAX_FRAMES: usize = 4;
+/// A repeated frame is at most this many frames older than the newest.
+pub const MAX_DISTANCE: usize = 16;
 /// Longest frame, in samples per channel (10 ms).
 pub const MAX_FRAME_SAMPLES: usize = 480;
 /// Flag: the sender gets no sound from its sound device and sends silence instead.
 pub const FLAG_NO_INPUT: u8 = 1;
 
 const MAGIC: [u8; 2] = *b"NA";
-const HEADER_BYTES: usize = 16;
+/// Bytes before the first frame.
+pub const HEADER_BYTES: usize = 16;
+/// Bytes before the data of each frame.
+pub const FRAME_HEADER_BYTES: usize = 3;
 
 /// How the sound in a frame is encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +65,7 @@ pub struct Packet<'a> {
     pub frame_samples: u16,
     pub stream: u32,
     pub sequence: u32,
-    frames: [&'a [u8]; MAX_FRAMES],
+    frames: [(u8, &'a [u8]); MAX_FRAMES],
     count: usize,
 }
 
@@ -85,14 +90,23 @@ impl<'a> Packet<'a> {
         if !valid_frame_samples(frame_samples) || !(1..=MAX_FRAMES).contains(&count) {
             return Err(PacketError::Malformed);
         }
-        let mut frames: [&[u8]; MAX_FRAMES] = [&[]; MAX_FRAMES];
-        for frame in frames.iter_mut().take(count) {
-            let (length, after) = rest.split_first_chunk::<2>().ok_or(PacketError::Malformed)?;
-            let length = usize::from(u16::from_be_bytes(*length));
+        let mut frames: [(u8, &[u8]); MAX_FRAMES] = [(0, &[]); MAX_FRAMES];
+        let mut least = 0;
+        for (n, frame) in frames.iter_mut().take(count).enumerate() {
+            let (head, after) = rest.split_first_chunk::<FRAME_HEADER_BYTES>().ok_or(PacketError::Malformed)?;
+            let [distance, l0, l1] = *head;
+            // The first is the newest; the others must be older and older.
+            if distance < least || usize::from(distance) > MAX_DISTANCE || (n == 0 && distance != 0) {
+                return Err(PacketError::Malformed);
+            }
+            least = distance + 1;
+            let length = usize::from(u16::from_be_bytes([l0, l1]));
             if length == 0 || length > MAX_FRAME_BYTES {
                 return Err(PacketError::Malformed);
             }
-            (*frame, rest) = after.split_at_checked(length).ok_or(PacketError::Malformed)?;
+            let (data, after) = after.split_at_checked(length).ok_or(PacketError::Malformed)?;
+            *frame = (distance, data);
+            rest = after;
         }
         if !rest.is_empty() {
             return Err(PacketError::Malformed);
@@ -108,8 +122,8 @@ impl<'a> Packet<'a> {
         })
     }
 
-    /// The frames, newest first. Frame `n` has the sequence number `sequence - n`.
-    pub fn frames(&self) -> &[&'a [u8]] {
+    /// The frames, newest first, each with its distance: its sequence number is `sequence - distance`.
+    pub fn frames(&self) -> &[(u8, &'a [u8])] {
         &self.frames[..self.count]
     }
 }
@@ -124,16 +138,27 @@ pub struct Packetizer {
     frame_samples: u16,
     stream: u32,
     sequence: u32,
-    repeats: usize,
+    repeats: &'static [u8],
     /// Earlier frames, newest first.
-    history: [(usize, Box<[u8; MAX_FRAME_BYTES]>); MAX_FRAMES - 1],
+    history: [(usize, Box<[u8; MAX_FRAME_BYTES]>); MAX_DISTANCE],
 }
 
 impl Packetizer {
-    /// `stream` must be a new random number for every start. `repeats` is how many earlier frames each packet carries.
-    /// Returns `None` for a frame length or number of repeats that the format does not allow.
-    pub fn new(codec: Codec, frame_samples: u16, repeats: usize, stream: u32, first_sequence: u32) -> Option<Self> {
-        if !valid_frame_samples(frame_samples) || repeats >= MAX_FRAMES {
+    /// `stream` must be a new random number for every start. `repeats` tells which earlier
+    /// frames each packet carries: 1 is the one just before. Returns `None` for values that the format does not allow.
+    pub fn new(
+        codec: Codec,
+        frame_samples: u16,
+        repeats: &'static [u8],
+        stream: u32,
+        first_sequence: u32,
+    ) -> Option<Self> {
+        if !valid_frame_samples(frame_samples)
+            || repeats.len() >= MAX_FRAMES
+            || repeats.first() == Some(&0)
+            || repeats.last().is_some_and(|last| usize::from(*last) > MAX_DISTANCE)
+            || !repeats.is_sorted_by(|a, b| a < b)
+        {
             return None;
         }
         Some(Self {
@@ -149,7 +174,8 @@ impl Packetizer {
     /// Writes the packet for the next frame into `out` and returns its length. Repeats that do not fit are left out.
     pub fn write(&mut self, frame: &[u8], flags: u8, out: &mut [u8]) -> Result<usize, PacketError> {
         let limit = out.len().min(MAX_PACKET_BYTES);
-        if frame.is_empty() || frame.len() > MAX_FRAME_BYTES || HEADER_BYTES + 2 + frame.len() > limit {
+        if frame.is_empty() || frame.len() > MAX_FRAME_BYTES || HEADER_BYTES + FRAME_HEADER_BYTES + frame.len() > limit
+        {
             return Err(PacketError::TooLarge);
         }
         out[..2].copy_from_slice(&MAGIC);
@@ -161,14 +187,19 @@ impl Packetizer {
         out[12..16].copy_from_slice(&self.sequence.to_be_bytes());
         let mut end = HEADER_BYTES;
         let mut count = 0;
-        let earlier = self.history.iter().take(self.repeats).map(|(length, data)| &data[..*length]);
-        for data in std::iter::once(frame).chain(earlier) {
-            if data.is_empty() || end + 2 + data.len() > limit {
-                break;
+        let earlier = self.repeats.iter().map(|distance| {
+            let (length, data) = &self.history[usize::from(*distance) - 1];
+            (*distance, &data[..*length])
+        });
+        for (distance, data) in std::iter::once((0, frame)).chain(earlier) {
+            let start = end + FRAME_HEADER_BYTES;
+            if data.is_empty() || start + data.len() > limit {
+                continue;
             }
-            out[end..end + 2].copy_from_slice(&(data.len() as u16).to_be_bytes());
-            out[end + 2..end + 2 + data.len()].copy_from_slice(data);
-            end += 2 + data.len();
+            out[end] = distance;
+            out[end + 1..start].copy_from_slice(&(data.len() as u16).to_be_bytes());
+            end = start + data.len();
+            out[start..end].copy_from_slice(data);
             count += 1;
         }
         out[5] = count;
@@ -182,26 +213,47 @@ impl Packetizer {
     }
 }
 
+impl Packetizer {
+    /// Leaves out one frame, for example because it could not be encoded. The receiver hides it.
+    pub fn skip(&mut self) {
+        self.history.rotate_right(1);
+        self.history[0].0 = 0;
+        self.sequence = self.sequence.wrapping_add(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn repeats_earlier_frames_and_wraps() {
-        let mut packetizer = Packetizer::new(Codec::Opus, 120, 2, 7, u32::MAX).unwrap();
+        let mut packetizer = Packetizer::new(Codec::Opus, 120, &[1, 3], 7, u32::MAX - 1).unwrap();
         let mut out = [0; MAX_PACKET_BYTES];
-        packetizer.write(b"one", 0, &mut out).unwrap();
-        packetizer.write(b"two", 0, &mut out).unwrap();
+        for frame in [&b"one"[..], b"two", b"other"] {
+            packetizer.write(frame, 0, &mut out).unwrap();
+        }
         let length = packetizer.write(b"three", FLAG_NO_INPUT, &mut out).unwrap();
         let packet = Packet::parse(&out[..length]).unwrap();
-        assert_eq!(packet.frames(), [&b"three"[..], b"two", b"one"]);
+        assert_eq!(packet.frames(), [(0, &b"three"[..]), (1, b"other"), (3, b"one")]);
         assert_eq!((packet.stream, packet.sequence, packet.flags), (7, 1, FLAG_NO_INPUT));
         assert_eq!((packet.codec, packet.frame_samples), (Codec::Opus, 120));
     }
 
     #[test]
+    fn a_skipped_frame_is_never_repeated() {
+        let mut packetizer = Packetizer::new(Codec::Opus, 120, &[1, 2], 7, 0).unwrap();
+        let mut out = [0; MAX_PACKET_BYTES];
+        packetizer.write(b"one", 0, &mut out).unwrap();
+        packetizer.skip();
+        let length = packetizer.write(b"three", 0, &mut out).unwrap();
+        let packet = Packet::parse(&out[..length]).unwrap();
+        assert_eq!((packet.sequence, packet.frames()), (2, &[(0, &b"three"[..]), (2, b"one")][..]));
+    }
+
+    #[test]
     fn leaves_out_repeats_that_do_not_fit() {
-        let mut packetizer = Packetizer::new(Codec::Pcm16, 240, 1, 7, 0).unwrap();
+        let mut packetizer = Packetizer::new(Codec::Pcm16, 240, &[1], 7, 0).unwrap();
         let mut out = [0; 2000];
         packetizer.write(&[1; 960], 0, &mut out).unwrap();
         let length = packetizer.write(&[2; 960], 0, &mut out).unwrap();
@@ -212,7 +264,7 @@ mod tests {
 
     #[test]
     fn refuses_damaged_packets_without_panic() {
-        let mut packetizer = Packetizer::new(Codec::Opus, 120, 1, 7, 0).unwrap();
+        let mut packetizer = Packetizer::new(Codec::Opus, 120, &[1], 7, 0).unwrap();
         let mut out = [0; MAX_PACKET_BYTES];
         packetizer.write(b"abc", 0, &mut out).unwrap();
         let length = packetizer.write(b"defg", 0, &mut out).unwrap();

@@ -1,4 +1,4 @@
-//! Turns frames of bytes into sound. Opus comes in the next step; uncompressed sound is here for tests and comparison.
+//! Turns frames of bytes into sound: Opus, and uncompressed sound for tests and comparison.
 
 use crate::CHANNELS;
 use crate::packet::{Codec, MAX_FRAME_SAMPLES};
@@ -7,16 +7,14 @@ use crate::packet::{Codec, MAX_FRAME_SAMPLES};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeError;
 
-/// Decodes one stream. Runs in the audio callback: `decode`, `conceal` and `reset` must not allocate, lock or panic.
+/// Decodes one stream. Runs in the audio callback: nothing here may allocate, lock or panic.
 pub trait Decoder {
-    /// The codec that this decoder understands.
-    fn codec(&self) -> Codec;
+    /// Forgets the previous stream and prepares for a new one. Returns false if it does not understand the codec.
+    fn start(&mut self, codec: Codec) -> bool;
     /// Decodes a frame. `out` has exactly the length of one frame, interleaved.
     fn decode(&mut self, frame: &[u8], out: &mut [f32]) -> Result<(), DecodeError>;
     /// Fills `out` with something that hides a missing frame.
     fn conceal(&mut self, out: &mut [f32]);
-    /// Forgets the previous stream.
-    fn reset(&mut self);
 }
 
 /// Writes interleaved samples as 16-bit bytes. `out` needs two bytes for each sample.
@@ -44,8 +42,9 @@ impl Default for Pcm16Decoder {
 }
 
 impl Decoder for Pcm16Decoder {
-    fn codec(&self) -> Codec {
-        Codec::Pcm16
+    fn start(&mut self, codec: Codec) -> bool {
+        self.last.fill(0.0);
+        codec == Codec::Pcm16
     }
 
     fn decode(&mut self, frame: &[u8], out: &mut [f32]) -> Result<(), DecodeError> {
@@ -69,8 +68,56 @@ impl Decoder for Pcm16Decoder {
         }
         last.copy_from_slice(&out[..length]);
     }
+}
 
-    fn reset(&mut self) {
-        self.last.fill(0.0);
+/// Decoder for both codecs.
+pub struct SoundDecoder {
+    codec: Codec,
+    pcm16: Pcm16Decoder,
+    opus: opusic_c::Decoder,
+}
+
+impl SoundDecoder {
+    /// Returns `None` if there is not enough memory.
+    pub fn new() -> Option<Self> {
+        let opus = opusic_c::Decoder::new(opusic_c::Channels::Stereo, opusic_c::SampleRate::Hz48000).ok()?;
+        Some(Self { codec: Codec::Opus, pcm16: Pcm16Decoder::new(), opus })
+    }
+
+    fn opus(&mut self, frame: &[u8], out: &mut [f32]) -> Result<(), DecodeError> {
+        match self.opus.decode_float_to_slice(frame, out, false) {
+            Ok(samples) if samples * CHANNELS == out.len() => Ok(()),
+            _ => Err(DecodeError),
+        }
+    }
+}
+
+impl Decoder for SoundDecoder {
+    fn start(&mut self, codec: Codec) -> bool {
+        self.codec = codec;
+        match codec {
+            Codec::Pcm16 => self.pcm16.start(codec),
+            Codec::Opus => self.opus.reset().is_ok(),
+        }
+    }
+
+    fn decode(&mut self, frame: &[u8], out: &mut [f32]) -> Result<(), DecodeError> {
+        match self.codec {
+            Codec::Pcm16 => self.pcm16.decode(frame, out),
+            Codec::Opus if frame.is_empty() => Err(DecodeError),
+            Codec::Opus => self.opus(frame, out),
+        }
+    }
+
+    fn conceal(&mut self, out: &mut [f32]) {
+        match self.codec {
+            Codec::Pcm16 => self.pcm16.conceal(out),
+            // Opus hides a missing frame itself when it gets no data.
+            Codec::Opus => {
+                if self.opus(&[], out).is_err() {
+                    out.fill(0.0);
+                }
+            }
+        }
     }
 }

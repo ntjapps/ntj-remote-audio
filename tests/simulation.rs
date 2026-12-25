@@ -1,8 +1,9 @@
 //! Plays a tone through a simulated sender, network and sound device, much faster than real time.
 
-use remote_audio::codec::{Pcm16Decoder, encode_pcm16};
+use remote_audio::codec::{SoundDecoder, encode_pcm16};
 use remote_audio::packet::{Codec, FLAG_NO_INPUT, MAX_PACKET_BYTES, Packetizer};
 use remote_audio::receiver::{Link, Receiver};
+use remote_audio::sender::{Sender, Settings};
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
@@ -31,7 +32,10 @@ struct Simulation {
     playback: usize,
     jitter_ms: f64,
     loss: f64,
-    repeats: usize,
+    /// Chance that a whole capture block is lost, as in a flooded network.
+    block_loss: f64,
+    codec: Codec,
+    repeats: &'static [u8],
     first_sequence: u32,
     /// Nothing gets through between these seconds: held back and then delivered at once, or lost.
     hold: Option<(f64, f64)>,
@@ -42,7 +46,7 @@ struct Simulation {
     amplitude: f64,
     tone: f64,
 
-    receiver: Receiver<Pcm16Decoder>,
+    receiver: Receiver<SoundDecoder>,
     now: f64,
     packets: u64,
     lost: u64,
@@ -61,7 +65,9 @@ impl Simulation {
             playback: 480,
             jitter_ms: 0.3,
             loss: 0.0,
-            repeats: 1,
+            block_loss: 0.0,
+            codec: Codec::Pcm16,
+            repeats: &[1],
             first_sequence: 0,
             hold: None,
             cut: None,
@@ -69,7 +75,7 @@ impl Simulation {
             flags: 0,
             amplitude: 0.5,
             tone: 440.0,
-            receiver: Receiver::new(Pcm16Decoder::new()),
+            receiver: Receiver::new(SoundDecoder::new().unwrap()),
             now: 0.0,
             packets: 0,
             lost: 0,
@@ -84,6 +90,7 @@ impl Simulation {
         let sender_rate = 48_000.0 * (1.0 + self.sender_ppm / 1e6);
         let receiver_rate = 48_000.0 * (1.0 + self.receiver_ppm / 1e6);
         let mut packetizer = Packetizer::new(Codec::Pcm16, FRAME as u16, self.repeats, 1, self.first_sequence).unwrap();
+        let mut opus = Sender::new(Settings { repeats: self.repeats, ..Settings::default() }, 1).unwrap();
         let mut network: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
         let (mut captured, mut sent) = (0usize, 0usize);
         let mut out = vec![0.0f32; self.playback * 2];
@@ -106,26 +113,35 @@ impl Simulation {
                     break;
                 }
                 captured += self.capture;
+                let block_lost = random.next() < self.block_loss;
                 if self.restart.is_some_and(|at| time > at * 1e9) && !restarted {
                     restarted = true;
                     packetizer = Packetizer::new(Codec::Pcm16, FRAME as u16, self.repeats, 2, 77).unwrap();
                 }
                 while sent + FRAME <= captured {
-                    let mut samples = [0.0f32; FRAME * 2];
-                    for (n, sample) in samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let mut samples = [[0.0f32; 2]; FRAME];
+                    for (n, sample) in samples.iter_mut().enumerate() {
                         let position = (sent + n) as f64 / 48_000.0;
                         // Left and right together tell which moment of the tone this is.
                         let (sin, cos) = (TAU * self.tone * position).sin_cos();
                         *sample = [(self.amplitude * sin) as f32, (self.amplitude * cos) as f32];
                     }
                     sent += FRAME;
-                    let mut frame = [0; FRAME * 4];
-                    encode_pcm16(&samples, &mut frame);
                     let mut packet = [0; MAX_PACKET_BYTES];
-                    let length = packetizer.write(&frame, self.flags, &mut packet).unwrap();
+                    let mut length = 0;
+                    if self.codec == Codec::Opus {
+                        opus.push(samples.as_flattened(), self.flags, |bytes| {
+                            length = bytes.len();
+                            packet[..length].copy_from_slice(bytes);
+                        });
+                    } else {
+                        let mut frame = [0; FRAME * 4];
+                        encode_pcm16(samples.as_flattened(), &mut frame);
+                        length = packetizer.write(&frame, self.flags, &mut packet).unwrap();
+                    }
                     self.packets += 1;
                     let during = |span: Option<(f64, f64)>| span.filter(|s| time >= s.0 * 1e9 && time < s.1 * 1e9);
-                    if random.next() < self.loss || during(self.cut).is_some() {
+                    if random.next() < self.loss || block_lost || during(self.cut).is_some() {
                         self.lost += 1;
                         continue;
                     }
@@ -208,6 +224,22 @@ fn four_hours_with_different_clocks() {
 #[ignore = "a full event of four hours; run with: cargo test --release -- --ignored"]
 fn four_hours_with_nearly_equal_clocks() {
     runs_without_dropout(-3.0, 2.0, 4.0 * 3600.0);
+}
+
+#[test]
+fn keeps_its_margin_while_it_learns_the_clocks() {
+    for ppm in [-400.0, -300.0, -200.0, -100.0, -50.0, 50.0, 100.0, 200.0, 300.0, 400.0] {
+        let mut simulation = Simulation { sender_ppm: ppm, ..Simulation::new() };
+        let mut least = f64::MAX;
+        simulation.run(240.0, |simulation, second| {
+            if second > 3.0 {
+                least = least.min(simulation.receiver.slack_ms());
+            }
+        });
+        assert_undisturbed(&simulation);
+        // 5 ms is the target: 2.5 ms margin and one repeat.
+        assert!(least > 2.5, "only {least:.2} ms to spare at {ppm} ppm");
+    }
 }
 
 #[test]
@@ -311,4 +343,38 @@ fn delay_is_short() {
         assert!(most < limit, "capture {capture}, playback {playback}: {most:.1} ms");
         assert_undisturbed(&simulation);
     }
+}
+
+#[test]
+fn opus_plays_cleanly_and_hides_losses() {
+    let mut simulation = Simulation { codec: Codec::Opus, repeats: &[1, 4], sender_ppm: 90.0, ..Simulation::new() };
+    simulation.run(60.0, |simulation, second| {
+        simulation.assert_no_click(second);
+        assert_eq!(simulation.receiver.link(simulation.now as u64), Link::Sound);
+        assert!((0.4..0.6).contains(&simulation.receiver.peak()) || second < 3.0);
+    });
+    assert_undisturbed(&simulation);
+
+    let mut lossy = Simulation { codec: Codec::Opus, repeats: &[1], loss: 0.2, ..Simulation::new() };
+    let mut worst = 0.0f32;
+    lossy.run(60.0, |simulation, _| worst = worst.max(simulation.bend));
+    println!("strongest bend with 20 % loss: {worst}");
+    // Hiding cannot be perfect, but it must not crack: a tone that starts at once would give 0.029.
+    assert!(worst < 0.02, "crack: {worst}");
+    assert!(lossy.receiver.counters().missing > 500);
+}
+
+#[test]
+fn a_flooded_network_that_drops_whole_blocks() {
+    let flooded = |repeats, seconds| {
+        let mut simulation = Simulation { codec: Codec::Opus, block_loss: 0.01, repeats, ..Simulation::new() };
+        simulation.run(seconds, |_, _| {});
+        (simulation.receiver.counters(), simulation.lost)
+    };
+    let (without, lost) = flooded(&[1], 300.0);
+    let (with, _) = flooded(&[1, 4], 300.0);
+    println!("{lost} packets lost; missing without the second repeat {}, with it {}", without.missing, with.missing);
+    // The repeat in the next packet saves only the last frame of each block.
+    assert!(without.missing > lost / 2);
+    assert!(with.missing < without.missing / 10, "{with:?}");
 }

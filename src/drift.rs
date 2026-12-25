@@ -9,6 +9,9 @@ use crate::SAMPLE_RATE;
 pub const MAX_CORRECTION: f64 = 0.001;
 /// Response in radians per second. Slow, so that network jitter does not become wobble.
 const RESPONSE: f64 = 0.05;
+/// Used when there is less time to spare than wanted: before the clock difference is learned, the slack settles too low by
+/// the clock difference divided by the response, and that must not use up the margin.
+const URGENT_RESPONSE: f64 = 0.2;
 
 /// Slow proportional-integral controller.
 #[derive(Clone, Debug, Default)]
@@ -21,11 +24,12 @@ impl DriftControl {
     /// `slack` and `target` in samples, `seconds` since the last call.
     pub fn update(&mut self, slack: f64, target: f64, seconds: f64) {
         let error = (slack - target) / f64::from(SAMPLE_RATE);
-        let wanted = self.clock_difference + RESPONSE * error;
+        let response = if error < 0.0 { URGENT_RESPONSE } else { RESPONSE };
+        let wanted = self.clock_difference + response * error;
         self.correction = wanted.clamp(-MAX_CORRECTION, MAX_CORRECTION);
         // While limited, do not learn: the error then says nothing about the clocks.
         if self.correction == wanted {
-            let learned = self.clock_difference + RESPONSE * RESPONSE / 4.0 * error * seconds;
+            let learned = self.clock_difference + response * response / 4.0 * error * seconds;
             self.clock_difference = learned.clamp(-MAX_CORRECTION, MAX_CORRECTION);
         }
     }

@@ -1,13 +1,16 @@
 //! Sends the sound of one PC straight to another on the same network, with little delay and little bandwidth.
 //!
-//! So far only the parts that need no sound device: packets, jitter buffer and clock correction. The design is in
-//! `docs/design.md`, the order of work in `docs/handover.md`.
+//! [`sender`] and [`receiver`] know nothing of sockets or sound devices. [`network`] connects them to UDP. Sound devices
+//! and the window are still missing. The design is in `docs/design.md`, the order of work in `docs/handover.md`.
 
 pub mod codec;
 pub mod drift;
+pub mod network;
 pub mod packet;
 pub mod receiver;
+pub mod report;
 pub mod resample;
+pub mod sender;
 
 /// Samples per second, everywhere in the program.
 pub const SAMPLE_RATE: u32 = 48_000;

@@ -6,7 +6,7 @@
 
 use crate::codec::Decoder;
 use crate::drift::DriftControl;
-use crate::packet::{FLAG_NO_INPUT, MAX_FRAME_BYTES, MAX_FRAME_SAMPLES, Packet};
+use crate::packet::{Codec, FLAG_NO_INPUT, MAX_FRAME_BYTES, MAX_FRAME_SAMPLES, Packet};
 use crate::resample::Resampler;
 use crate::{CHANNELS, SAMPLE_RATE};
 
@@ -18,6 +18,8 @@ const HIDDEN_FRAMES: u32 = 4;
 const FIRST_MARGIN: u32 = 120;
 /// Added each time a packet comes too late (2.5 ms), up to [`MAX_MARGIN`].
 const MARGIN_STEP: u32 = 120;
+/// Largest step when a repeat shows how much was missing (12.5 ms).
+const MAX_STEP: u32 = 600;
 /// Largest time to spare (25 ms).
 const MAX_MARGIN: u32 = 1200;
 /// Extra buffer at every start (20 ms). The clock correction then removes what turns out not to be needed.
@@ -34,8 +36,15 @@ const TAKEOVER_NS: u64 = 200_000_000;
 /// Below this level (-60 dB) the sound counts as silence.
 const SILENCE: f32 = 0.001;
 
+/// From 1 at the start of a fade to 0 at its end, flat at both.
+fn fade(left: u32) -> f32 {
+    let part = left as f32 / SMOOTH_SAMPLES as f32;
+    part * part * (3.0 - 2.0 * part)
+}
+
 /// What the user must be told. Only [`Link::Sound`] means that sound is really being played.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Link {
     /// The sound device of this PC does not ask for sound.
     OutputStopped,
@@ -51,6 +60,11 @@ pub enum Link {
     Sound,
 }
 
+impl Link {
+    pub const ALL: [Self; 6] =
+        [Self::OutputStopped, Self::NoPackets, Self::Buffering, Self::NoInput, Self::Silent, Self::Sound];
+}
+
 /// Counters since the start of the program.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
@@ -64,6 +78,8 @@ pub struct Counters {
     pub interruptions: u64,
     /// Frames thrown away to get back to a short delay.
     pub skipped: u64,
+    /// Times that the sound jumped ahead while playing, because this PC had stopped taking sound for a while.
+    pub jumps: u64,
     /// Packets that were damaged, or of another version or format.
     pub refused: u64,
     /// Packets from a second sender.
@@ -93,8 +109,10 @@ struct Slot {
 
 struct Stream {
     id: u32,
+    codec: Codec,
     frame_samples: u32,
-    repeats: u32,
+    /// How many frames later the first repeat comes.
+    repeat_after: u32,
     no_input: bool,
     /// Newest frame that arrived.
     highest: u64,
@@ -117,11 +135,13 @@ pub struct Receiver<D> {
     cursor: usize,
     missing_in_row: u32,
     last_sample: [f32; CHANNELS],
+    /// Difference between the last two samples.
+    last_step: [f32; CHANNELS],
     smooth_next: bool,
-    /// Fade in from silence, instead of from the last sample.
-    smooth_silence: bool,
     smooth_offset: [f32; CHANNELS],
     smooth_left: u32,
+    /// Samples left of the fade-in after silence.
+    fade_left: u32,
 
     margin: u32,
     margin_raised: bool,
@@ -153,10 +173,11 @@ impl<D: Decoder> Receiver<D> {
             cursor: 120,
             missing_in_row: 0,
             last_sample: [0.0; CHANNELS],
+            last_step: [0.0; CHANNELS],
             smooth_next: false,
-            smooth_silence: true,
             smooth_offset: [0.0; CHANNELS],
             smooth_left: 0,
+            fade_left: 0,
             margin: FIRST_MARGIN,
             margin_raised: false,
             reference: None,
@@ -177,14 +198,10 @@ impl<D: Decoder> Receiver<D> {
             self.counters.refused += 1;
             return;
         };
-        if packet.codec != self.decoder.codec() {
-            self.counters.refused += 1;
-            return;
-        }
         let samples = u32::from(packet.frame_samples);
         let index = match &self.stream {
             Some(stream) if stream.id == packet.stream => {
-                if stream.frame_samples != samples {
+                if stream.frame_samples != samples || stream.codec != packet.codec {
                     self.counters.refused += 1;
                     return;
                 }
@@ -212,16 +229,22 @@ impl<D: Decoder> Receiver<D> {
             stream.highest = index;
             stream.no_input = packet.flags & FLAG_NO_INPUT != 0;
         }
-        stream.repeats = stream.repeats.max(packet.frames().len() as u32 - 1);
-        if let Some((time, position)) = self.reference {
-            // Samples between the arrival of this frame and the moment it is needed at the earliest.
+        if let Some((distance, _)) = packet.frames().get(1) {
+            stream.repeat_after = u32::from(*distance);
+        }
+        // Samples between the arrival of this frame and the moment it is needed at the earliest.
+        let slack = self.reference.map(|(time, position)| {
             let ahead = (index * u64::from(samples)) as f64 - position as f64;
-            let elapsed = (arrival as f64 - time as f64) * f64::from(SAMPLE_RATE) / 1e9;
-            let slack = ahead - elapsed;
+            ahead - (arrival as f64 - time as f64) * f64::from(SAMPLE_RATE) / 1e9
+        });
+        if let Some(slack) = slack {
             self.window_slack = Some(self.window_slack.map_or(slack, |least| least.min(slack)));
         }
-        for (n, frame) in packet.frames().iter().enumerate() {
-            self.store(index - n as u64, frame, n > 0);
+        for (distance, frame) in packet.frames() {
+            // For a repeat it is known how much earlier it had to come.
+            let behind = u32::from(*distance) * samples;
+            let short = slack.filter(|_| *distance > 0).map_or(0.0, |slack| f64::from(behind) - slack);
+            self.store(index - u64::from(*distance), frame, *distance > 0, short.max(0.0) as u32);
         }
     }
 
@@ -230,14 +253,16 @@ impl<D: Decoder> Receiver<D> {
         let index = (1 << 32) + u64::from(packet.sequence);
         self.stream = Some(Stream {
             id: packet.stream,
+            codec: packet.codec,
             frame_samples: u32::from(packet.frame_samples),
-            repeats: 0,
+            repeat_after: 0,
             no_input: false,
             highest: index,
             next: index,
         });
         self.slots.fill(Slot { index: 0, state: SlotState::Empty, length: 0 });
-        self.decoder.reset();
+        // Without a decoder every frame counts as missing, which the counters then show.
+        self.decoder.start(packet.codec);
         self.stop_playing();
         index
     }
@@ -250,7 +275,7 @@ impl<D: Decoder> Receiver<D> {
         self.smooth_next = true;
     }
 
-    fn store(&mut self, index: u64, frame: &[u8], repeat: bool) {
+    fn store(&mut self, index: u64, frame: &[u8], repeat: bool, short: u32) {
         let Some(stream) = &self.stream else { return };
         let place = (index % SLOTS) as usize;
         let slot = &mut self.slots[place];
@@ -260,7 +285,8 @@ impl<D: Decoder> Receiver<D> {
                 self.counters.late += 1;
                 // Dropouts are worse than delay: raise it, at most once per second, and never lower it again.
                 if !self.margin_raised {
-                    self.margin = (self.margin + MARGIN_STEP).min(MAX_MARGIN);
+                    let step = if short > 0 { short + MARGIN_STEP / 2 } else { MARGIN_STEP };
+                    self.margin = (self.margin + step.clamp(MARGIN_STEP, MAX_STEP)).min(MAX_MARGIN);
                     self.margin_raised = true;
                 }
             }
@@ -320,9 +346,10 @@ impl<D: Decoder> Receiver<D> {
         self.window_start = now;
     }
 
-    /// Wanted slack in samples: the margin, and the time until the last repeat of a lost frame arrives.
+    /// Wanted slack in samples: the margin, and the time until the first repeat of a lost frame arrives.
+    /// Later repeats do not count: they raise the margin when they are needed.
     fn target(&self) -> u32 {
-        self.margin + self.stream.as_ref().map_or(0, |stream| stream.repeats * stream.frame_samples)
+        self.margin + self.stream.as_ref().map_or(0, |stream| stream.repeat_after * stream.frame_samples)
     }
 
     /// Puts the next frame of sound, or of silence, into `self.frame`.
@@ -346,6 +373,7 @@ impl<D: Decoder> Receiver<D> {
         }
         if self.state == State::Buffering || too_much {
             self.counters.skipped += level - start_level;
+            self.counters.jumps += u64::from(self.state == State::Playing);
             stream.next = stream.highest + 1 - start_level;
             self.state = State::Playing;
             self.smooth_next = true;
@@ -388,21 +416,28 @@ impl<D: Decoder> Receiver<D> {
         let out = &mut self.frame[..self.frame_samples * CHANNELS];
         if self.smooth_next {
             self.smooth_next = false;
-            self.smooth_left = SMOOTH_SAMPLES;
-            self.smooth_silence = self.last_sample == [0.0; CHANNELS];
-            self.smooth_offset = [self.last_sample[0] - out[0], self.last_sample[1] - out[1]];
+            if self.last_sample == [0.0; CHANNELS] {
+                self.fade_left = SMOOTH_SAMPLES;
+                self.smooth_left = 0;
+            } else {
+                // A fade-in that is under way continues.
+                let level = 1.0 - fade(self.fade_left);
+                self.smooth_left = SMOOTH_SAMPLES;
+                // Go on in the direction of the sound; stopping at the last sample would crackle.
+                self.smooth_offset = std::array::from_fn(|n| self.last_sample[n] + self.last_step[n] - out[n] * level);
+            }
         }
         for sample in out.as_chunks_mut::<CHANNELS>().0 {
-            if self.smooth_left > 0 {
-                let part = self.smooth_left as f32 / SMOOTH_SAMPLES as f32;
-                // Starts and ends flat.
-                let weight = part * part * (3.0 - 2.0 * part);
+            if self.fade_left > 0 || self.smooth_left > 0 {
+                let (level, rest) = (1.0 - fade(self.fade_left), fade(self.smooth_left));
                 for (value, offset) in sample.iter_mut().zip(self.smooth_offset) {
-                    *value = if self.smooth_silence { *value * (1.0 - weight) } else { *value + offset * weight };
+                    *value = *value * level + offset * rest;
                 }
-                self.smooth_left -= 1;
+                self.fade_left = self.fade_left.saturating_sub(1);
+                self.smooth_left = self.smooth_left.saturating_sub(1);
             }
-            self.last_sample = [sample[0], sample[1]];
+            self.last_step = [sample[0] - self.last_sample[0], sample[1] - self.last_sample[1]];
+            self.last_sample = *sample;
         }
     }
 
@@ -420,6 +455,11 @@ impl<D: Decoder> Receiver<D> {
             Some(_) if self.peak.max(self.window_peak) < SILENCE => Link::Silent,
             Some(_) => Link::Sound,
         }
+    }
+
+    /// Number of the stream that is played.
+    pub fn stream(&self) -> Option<u32> {
+        self.stream.as_ref().map(|stream| stream.id)
     }
 
     pub fn counters(&self) -> Counters {
