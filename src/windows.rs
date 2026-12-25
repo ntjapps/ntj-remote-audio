@@ -24,7 +24,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::w;
 
-type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 /// Keeps the PC awake and at full speed while the program runs. Call on the main thread. Returns what did not work.
 pub fn prepare_process() -> Vec<String> {
@@ -105,7 +105,7 @@ pub fn outputs() -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn milliseconds(frames: u32, format: &WaveFormat) -> f64 {
+pub(crate) fn milliseconds(frames: u32, format: &WaveFormat) -> f64 {
     f64::from(frames) * 1000.0 / f64::from(format.get_samplespersec().max(1))
 }
 
@@ -118,7 +118,7 @@ enum Block {
     Smallest,
 }
 
-fn open(id: &str) -> Result<(AudioClient, WaveFormat)> {
+pub(crate) fn open(id: &str) -> Result<(AudioClient, WaveFormat)> {
     let client = DeviceEnumerator::new()?.get_device(id)?.get_iaudioclient()?;
     let format = client.get_mixformat()?;
     Ok((client, format))
@@ -284,11 +284,19 @@ fn with_silence<T>(id: &str, block: Block, work: impl FnOnce() -> T) -> Result<(
     })
 }
 
+/// An output by its number in the list, from 1. None is the standard output.
 fn choose(number: Option<usize>) -> Result<Device> {
     let devices = DeviceEnumerator::new()?;
     let Some(number) = number else { return Ok(devices.get_default_device(Direction::Render)?) };
     let index = number.checked_sub(1).ok_or("the first output has number 1")?;
     Ok(devices.get_device_collection(Direction::Render)?.get_device_at_index(index as u32)?)
+}
+
+/// Name and permanent identity of an output.
+pub fn find_output(number: Option<usize>) -> Result<(String, String)> {
+    initialize_mta().ok()?;
+    let device = choose(number)?;
+    Ok((device.get_friendlyname()?, device.get_id()?))
 }
 
 /// Measures an output and writes the result with `tell`. `number` counts from 1; none is the standard output.

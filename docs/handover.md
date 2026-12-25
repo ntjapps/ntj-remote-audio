@@ -7,7 +7,7 @@ audio only, directly from the sending PC to one receiving PC, no server, low del
 
 ## State
 
-Steps 1 to 3 are done. The design, the owner's answers and the research are in [design.md](design.md).
+Steps 1 to 3 are done, step 4 is written but not proven on a real sound device. The design, the owner's answers and the research are in [design.md](design.md).
 
 | File | Content |
 |---|---|
@@ -18,13 +18,16 @@ Steps 1 to 3 are done. The design, the owner's answers and the research are in [
 | `src/codec.rs` | Decoding: Opus and uncompressed |
 | `src/network.rs` | UDP, threads, dropouts with their cause, state of the other PC |
 | `src/report.rs` | What the receiver tells the sender |
+| `src/device.rs` | Around sound devices, for every system: channels, silence when no sound comes, status values |
+| `src/windows_sound.rs` | Windows: playback, and capture of what an output plays; opens a lost device again |
 | `src/windows.rs` | Windows: process settings, and the check that measures the sound devices |
-| `src/main.rs` | Menu and command line for tests, with a tone and a simulated sound device |
+| `src/main.rs` | Menu and command line; `--tone` and `--simulate` work without sound devices |
 | `tests/simulation.rs` | Simulated sender, network and sound devices: loss, jitter, stalls, clock drift, delay |
 | `tests/network.rs` | Both sides over real UDP on one machine |
 | `tests/no_allocation.rs` | The receiver never allocates |
 
-The program plays and captures no sound yet, and has no window. Try it on two PCs: `receive` on one, `send ADDRESS` on the other. It measures the tone and plays nothing.
+There is no window yet. On Windows: `receive` on the sound PC, `send ADDRESS` on the ProPresenter PC, or the menu. Without sound devices:
+`receive --simulate` and `send ADDRESS --tone 440`; this measures the tone and plays nothing.
 Full events of four hours, about a minute: `cargo test --release -- --ignored`.
 
 `build.yml` makes the Windows program as an artifact.
@@ -34,6 +37,9 @@ Full events of four hours, about a minute: `cargo test --release -- --ignored`.
 - **The NDI dropouts come from the network** (owner's test): clean on the same PC, dropouts on another PC. NDI itself floods the network with a
   picture that nobody uses. Switch it off when this program takes over.
 - Target: 20 to 30 ms. About 10 ms is not realistic with normal Windows sound; see the design. Not known: the smallest loopback block on the real PC.
+- Tested under Wine with a virtual sound card: playback works, and the capture code gave a clean tone when it read an input instead of an
+  output (Wine cannot capture an output). Playback had a gap about every 20 s there, with any buffer size; probably Wine, not proven.
+  **Never tested: real Windows devices, capture of an output, small blocks, a device that disappears on Windows.**
 - Repeats cover short losses. No program can cover a network that stays full.
 
 ## Order of work
@@ -41,8 +47,8 @@ Full events of four hours, about a minute: `cargo test --release -- --ignored`.
 1. ~~Questions and `docs/design.md`.~~
 2. ~~Packet format, jitter buffer and drift correction, tested by simulation.~~
 3. ~~Opus, then a command line sender and receiver with a test tone. Log every dropout with its cause, outside the audio callback.~~
-4. Windows capture and playback, including devices that disappear and come back. Measure the block sizes first: the owner runs
-   the test program (`check`, or 1 in the menu) on both PCs and sends back `ntj-remote-audio-test.txt`.
+4. Windows capture and playback, including devices that disappear and come back. Written; the owner now tries it on both PCs
+   (menu 1 and 2) and measures the devices (menu 3), and sends back `ntj-remote-audio-log.txt` from both.
 5. Trial on the real PCs for the length of a full event, next to the present setup.
 6. A native Rust window (`egui` suggested), a zip in `build.yml`, and the user's guide in `README.md`.
 7. macOS and Linux sound devices.
@@ -51,4 +57,4 @@ A cloud session runs on Linux: it cannot test Windows sound devices. Say so, use
 
 ## Next prompt for the cloud session
 
-> Read CLAUDE.md, docs/handover.md and docs/design.md. Work on a branch from `dev`. Do step 4.
+> Read CLAUDE.md, docs/handover.md and docs/design.md. Work on a branch from `dev`. The owner sends the log files of step 4: find what is wrong, fix it.

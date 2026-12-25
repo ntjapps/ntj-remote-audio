@@ -406,46 +406,61 @@ pub enum Remote {
     Answer(Report),
 }
 
-/// Sends packets to one receiver and listens to its reports.
+/// Sends packets to one receiver.
 pub struct Transmitter {
+    socket: UdpSocket,
+    to: SocketAddr,
+    failed: Arc<AtomicU64>,
+}
+
+/// Listens to the reports of the receiver.
+pub struct Listener {
     socket: UdpSocket,
     to: SocketAddr,
     stream: u32,
     last_report: Option<(Instant, Report)>,
-    failed: u64,
+    failed: Arc<AtomicU64>,
+}
+
+/// Prepares to send a stream. The transmitter goes into the thread that captures the sound, the listener stays outside.
+/// `to` must be an IPv4 address.
+pub fn transmit(to: SocketAddr, stream: u32) -> io::Result<(Transmitter, Listener)> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    // Sending must never hold up the sound.
+    socket.set_nonblocking(true)?;
+    let failed = Arc::new(AtomicU64::new(0));
+    let listener = Listener { socket: socket.try_clone()?, to, stream, last_report: None, failed: failed.clone() };
+    Ok((Transmitter { socket, to, failed }, listener))
 }
 
 impl Transmitter {
-    /// `to` must be an IPv4 address.
-    pub fn new(to: SocketAddr, stream: u32) -> io::Result<Self> {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        // Sending must never hold up the sound.
-        socket.set_nonblocking(true)?;
-        Ok(Self { socket, to, stream, last_report: None, failed: 0 })
-    }
-
     /// Sends a packet. A failure is counted and not fatal: the network may come back.
     pub fn send(&mut self, packet: &[u8]) {
         // Not connected to the address, so that a change of the network does not end it.
-        match self.socket.send_to(packet, self.to) {
-            Ok(_) => {}
+        let failed = match self.socket.send_to(packet, self.to) {
+            Ok(_) => false,
             // This tells about an earlier packet; try this one again.
             Err(error) if matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused) => {
-                self.failed += u64::from(self.socket.send_to(packet, self.to).is_err());
+                self.socket.send_to(packet, self.to).is_err()
             }
-            Err(_) => self.failed += 1,
+            Err(_) => true,
+        };
+        if failed {
+            self.failed.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
 
+impl Listener {
     /// Packets that this PC could not send.
     pub fn failed(&self) -> u64 {
-        self.failed
+        self.failed.load(Ordering::Relaxed)
     }
 
     /// The latest state of the receiver. Call a few times per second. Does not wait.
     pub fn remote(&mut self) -> Remote {
         let mut buffer = [0; 64];
-        // Limited, so that strange traffic cannot hold up the sound.
+        // Limited, so that strange traffic cannot hold up the caller.
         for _ in 0..32 {
             match self.socket.recv_from(&mut buffer) {
                 Ok((length, from)) => {
