@@ -44,13 +44,14 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     #[cfg(windows)]
-    for problem in remote_audio::windows::prepare_process() {
-        println!("Note: {problem}");
-    }
+    let notes = remote_audio::windows::prepare_process();
+    #[cfg(not(windows))]
+    let notes: Vec<String> = Vec::new();
     if arguments.is_empty() {
-        menu();
+        menu(&notes);
         return ExitCode::SUCCESS;
     }
+    notes.iter().for_each(|note| println!("Note: {note}"));
     let result = match arguments.remove(0).as_str() {
         "receive" => receive(Options(arguments)),
         "send" => send(Options(arguments)),
@@ -67,7 +68,12 @@ fn main() -> ExitCode {
 }
 
 /// For people who start the program with a double click.
-fn menu() {
+fn menu(notes: &[String]) {
+    if runs_from_a_temporary_folder() {
+        println!("Please unpack the zip file first. Then start the program from the new folder.");
+        ask("Press Enter to close.");
+        return;
+    }
     // Next to the program, or where the system allows it.
     let beside = std::env::current_exe().ok().and_then(|path| path.parent().map(|folder| folder.join(LOG_NAME)));
     let writable = |path: &PathBuf| File::options().create(true).append(true).open(path).is_ok();
@@ -77,9 +83,15 @@ fn menu() {
     println!("  1  Check the sound devices of this PC (about 1 minute)");
     println!("  2  Network test, sound PC: start this first");
     println!("  3  Network test, ProPresenter PC: start this second\n");
+    let write = |line: &str| {
+        if let Ok(mut file) = Log::new(Some(log.clone())) {
+            file.line(line);
+        }
+    };
     let mut arguments = vec!["--log".to_owned(), log.clone()];
     let result = match ask("Type 1, 2 or 3 and press Enter: ").as_str() {
         "1" => {
+            notes.iter().for_each(|note| write(&format!("Note: {note}")));
             #[cfg(windows)]
             {
                 match remote_audio::windows::outputs() {
@@ -95,25 +107,46 @@ fn menu() {
         }
         "2" => {
             match own_address() {
-                Some(address) => println!("Type this address on the ProPresenter PC: {address}"),
+                Some(address) => println!(
+                    "Type this address on the ProPresenter PC: {address}\nIf this PC has more than one network (cable, Wi-Fi, VPN), \
+                     use the address of the cable\nto the other PC. The command ipconfig shows them all."
+                ),
                 None => {
                     println!("Type the IPv4 address of this PC on the ProPresenter PC. The command ipconfig shows it")
                 }
             }
-            println!("If Windows asks, allow access to the network. Close this window to end the test.\n");
+            println!(
+                "If Windows asks, allow access to the network.\nClose this window to end the test. Then send this file:\n  {log}\n"
+            );
+            notes.iter().for_each(|note| write(&format!("Note: {note}")));
             receive(Options(arguments))
         }
         "3" => {
-            arguments.insert(0, ask("Address that the sound PC shows: "));
-            println!("Close this window to end the test.\n");
-            send(Options(arguments))
+            let address = ask("Address that the sound PC shows: ");
+            // The message names the address: show it, but keep it out of the file.
+            if let Err(error) = resolve(&address) {
+                println!("Error: {error}");
+                Err("the address of the sound PC could not be used".into())
+            } else {
+                arguments.insert(0, address);
+                println!("Close this window to end the test. Then send this file:\n  {log}\n");
+                notes.iter().for_each(|note| write(&format!("Note: {note}")));
+                send(Options(arguments))
+            }
         }
         _ => Err("nothing chosen".into()),
     };
     if let Err(error) = result {
-        println!("Error: {error}");
+        write(&format!("Error: {error}"));
     }
     ask(&format!("\nResults: {log}\nPress Enter to close."));
+}
+
+/// Explorer runs a program inside a zip file from such a folder. The results would be hard to find there.
+fn runs_from_a_temporary_folder() -> bool {
+    let program = std::env::current_exe().and_then(|path| path.canonicalize());
+    let folder = std::env::temp_dir().canonicalize();
+    cfg!(windows) && matches!((program, folder), (Ok(program), Ok(folder)) if program.starts_with(&folder))
 }
 
 const LOG_NAME: &str = "ntj-remote-audio-test.txt";
@@ -213,7 +246,7 @@ fn describe(link: Link) -> &'static str {
 
 fn describe_dropout(cause: Cause, frames: u64, stopped: bool) -> String {
     let cause = match cause {
-        Cause::OutputPaused => "the sound output of this PC paused",
+        Cause::OutputPaused => "this PC paused",
         Cause::Late => "packets came too late; the sending PC or the network was slow",
         Cause::NothingArrived => "nothing arrived; the sender closed, or the network was down",
         Cause::Lost => "packets were lost in the network",
@@ -248,6 +281,9 @@ fn receive(mut options: Options) -> Result<()> {
     // Stands in for the callback of a sound device.
     let total = if wav.is_some() { seconds.unwrap_or(0) as usize * SAMPLE_RATE as usize * CHANNELS } else { 0 };
     let device = std::thread::Builder::new().name("output".into()).spawn(move || {
+        // As a real sound callback has.
+        #[cfg(windows)]
+        let _priority = remote_audio::windows::SoundPriority::new();
         let mut saved: Vec<f32> = Vec::with_capacity(total);
         let mut out = vec![0.0; block * CHANNELS];
         for n in 1u32.. {
@@ -263,6 +299,7 @@ fn receive(mut options: Options) -> Result<()> {
     })?;
 
     let mut next_status = start + Duration::from_secs(10);
+    let mut least_slack = f64::INFINITY;
     while running() {
         std::thread::sleep(Duration::from_millis(100));
         monitor.poll(|event| {
@@ -276,20 +313,25 @@ fn receive(mut options: Options) -> Result<()> {
                 Event::OtherVersion => "WARNING: the sending PC uses another version of this program".to_owned(),
             });
         });
+        // The worst moment since the last status line, not only the latest second. Zero: nothing measured yet.
+        if let Some(slack) = monitor.latest().map(|now| now.slack_ms).filter(|slack| *slack != 0.0) {
+            least_slack = least_slack.min(slack);
+        }
         if Instant::now() >= next_status
             && let Some(now) = monitor.latest()
         {
             next_status += Duration::from_secs(10);
             log.line(&format!(
-                "{}. Level {}, {:.1} ms to spare, clocks differ by {:.0} ppm, repaired {}, missing {}, stops {}",
+                "{}. Level {}, at least {} ms to spare, clocks differ by {:.0} ppm, repaired {}, missing {}, stops {}",
                 describe(monitor.link()),
                 decibels(now.peak),
-                now.slack_ms,
+                if least_slack.is_finite() { format!("{least_slack:.1}") } else { "?".to_owned() },
                 now.clock_difference_ppm,
                 now.counters.recovered,
                 now.counters.missing,
                 now.counters.interruptions,
             ));
+            least_slack = f64::INFINITY;
         }
     }
     let saved = device.join().map_err(|_| "the output thread failed")?;
@@ -313,6 +355,10 @@ fn send(mut options: Options) -> Result<()> {
     let mut sender = Sender::new(Settings { codec, bit_rate, ..Settings::default() }, stream)?;
     let mut transmitter = Transmitter::new(to, stream)?;
     log.line("Sending a test tone");
+    #[cfg(windows)]
+    let priority = remote_audio::windows::SoundPriority::new();
+    #[cfg(windows)]
+    log.line(if priority.is_ok() { "Priority for sound: yes" } else { "Priority for sound: no" });
 
     // Stands in for a sound device that delivers 10 ms at once.
     const BLOCK: usize = 480;
@@ -320,6 +366,7 @@ fn send(mut options: Options) -> Result<()> {
     let mut sound = [0.0; BLOCK * CHANNELS];
     let start = Instant::now();
     let (mut shown, mut failed) = (None, 0);
+    let mut latest = Duration::ZERO;
     let (mut most_late, mut told_late) = (Duration::ZERO, None::<Instant>);
     for n in 1u32.. {
         let due = start + block_time * n;
@@ -333,6 +380,15 @@ fn send(mut options: Options) -> Result<()> {
             *sample = [(0.25 * (std::f64::consts::TAU * tone * time).sin()) as f32; CHANNELS];
         }
         sender.push(&sound, 0, |packet| transmitter.send(packet));
+        latest = latest.max(late);
+        if n.is_multiple_of(1000) {
+            log.line(&format!(
+                "Sent at most {:.1} ms late, {} packets failed",
+                latest.as_secs_f64() * 1e3,
+                transmitter.failed()
+            ));
+            latest = Duration::ZERO;
+        }
         if late > Duration::from_millis(20) {
             most_late = most_late.max(late);
         } else if !most_late.is_zero() && told_late.is_none_or(|last| last.elapsed() > Duration::from_secs(10)) {

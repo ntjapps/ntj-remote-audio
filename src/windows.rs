@@ -33,17 +33,10 @@ pub fn prepare_process() -> Vec<String> {
     if unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) }.0 == 0 {
         problems.push("Windows may put this PC to sleep".to_owned());
     }
-    let state = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-        StateMask: 0,
-    };
-    // SAFETY: `state` has the type that this class of information needs, lives during the call, and its size is given.
-    let result = unsafe {
-        let size = size_of_val(&state) as u32;
-        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw const state).cast(), size)
-    };
-    if let Err(error) = result {
+    // Windows 10 refuses the timer setting, and then all of them; so try again without it.
+    let speed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    let result = forbid_throttling(speed | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+    if let Err(error) = result.or_else(|_| forbid_throttling(speed)) {
         problems.push(format!("Windows may slow this program down: {error}"));
     }
     // A click into the window would otherwise stop the program until a key is pressed. No console: nothing to do.
@@ -59,11 +52,24 @@ pub fn prepare_process() -> Vec<String> {
     problems
 }
 
-/// Priority for sound, for the present thread.
-struct SoundPriority(HANDLE);
+fn forbid_throttling(kinds: u32) -> windows::core::Result<()> {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: kinds,
+        StateMask: 0,
+    };
+    // SAFETY: `state` has the type that this class of information needs, lives during the call, and its size is given.
+    unsafe {
+        let size = size_of_val(&state) as u32;
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw const state).cast(), size)
+    }
+}
+
+/// Priority for sound, for the present thread, until it is dropped.
+pub struct SoundPriority(HANDLE);
 
 impl SoundPriority {
-    fn new() -> windows::core::Result<Self> {
+    pub fn new() -> windows::core::Result<Self> {
         let mut task = 0;
         // SAFETY: the name is a constant string that ends with zero, and `task` is valid during the call.
         unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) }.map(Self)
@@ -147,8 +153,8 @@ fn play_silence(id: &str, block: Block, stop: &AtomicBool, running: &mpsc::Sende
     let ready = client.set_get_eventhandle()?;
     let buffer = client.get_buffer_size()?;
     let render = client.get_audiorenderclient()?;
-    let clock = client.get_audioclock()?;
-    let frequency = clock.get_frequency()?.max(1) as f64;
+    let position_clock = client.get_audioclock()?;
+    let frequency = position_clock.get_frequency()?.max(1) as f64;
     let frame_bytes = format.get_blockalign() as usize;
     let silence = vec![0u8; buffer as usize * frame_bytes];
     let block = match client.get_current_shared_mode_engine_period() {
@@ -185,8 +191,10 @@ fn play_silence(id: &str, block: Block, stop: &AtomicBool, running: &mpsc::Sende
         if start.elapsed() > Duration::from_millis(500) {
             result.wait.add((now - last).as_secs_f64() * 1000.0);
             result.empty += u32::from(free >= buffer);
-            let (position, _) = clock.get_position()?;
-            let played = position as f64 / frequency * 1000.0;
+            // The position may be old: it was right at the time `at`.
+            let (position, at) = position_clock.get_position()?;
+            let age = if at == 0 { 0.0 } else { (clock() as f64 - at as f64).max(0.0) / 1e4 };
+            let played = position as f64 / frequency * 1000.0 + age;
             result.delay.add(written as f64 * 1000.0 / f64::from(format.get_samplespersec()) - played);
         }
         last = now;
@@ -197,6 +205,8 @@ fn play_silence(id: &str, block: Block, stop: &AtomicBool, running: &mpsc::Sende
 
 #[derive(Default)]
 struct Capture {
+    /// Block of the Windows sound engine, if it tells.
+    engine_block: Option<f64>,
     packets: u32,
     block: Values,
     wait: Values,
@@ -222,6 +232,8 @@ fn capture(id: &str, time: Duration) -> Result<Capture> {
     let mut data = vec![0u8; (format.get_samplespersec() * format.get_blockalign()) as usize];
     let mut result = Capture::default();
     client.start_stream()?;
+    result.engine_block =
+        client.get_current_shared_mode_engine_period().ok().map(|(_, frames)| milliseconds(frames, &format));
     let start = Instant::now();
     let mut last = start;
     while start.elapsed() < time {
@@ -317,23 +329,22 @@ fn check_device(number: Option<usize>, time: Duration, tell: &mut dyn FnMut(&str
     }
     drop(client);
 
+    // The smallest blocks come last, in case they have an effect that stays for a while.
+    tell("CAPTURE of this output, nothing else open");
+    tell_capture(capture(&id, time), tell);
     for (name, block) in [("normal", Block::Normal), ("smallest", Block::Smallest)] {
         tell(&format!("PLAYBACK, {name} blocks"));
         match with_silence(&id, block, || std::thread::sleep(time)) {
             Ok(((), playback)) => tell_playback(&playback, tell),
             Err(error) => tell(&format!("  does not work: {error}")),
         }
-    }
-    tell("CAPTURE of this output, nothing else open");
-    tell_capture(capture(&id, time), tell);
-    for (name, block) in [("normal", Block::Normal), ("smallest", Block::Smallest)] {
         tell(&format!("CAPTURE of this output, while it plays silence in {name} blocks"));
         // The capture has its own thread too, as in the real program.
         let work = || std::thread::scope(|scope| scope.spawn(|| capture(&id, time)).join());
         match with_silence(&id, block, work) {
             Ok((captured, playback)) => {
                 tell_capture(captured.unwrap_or_else(|_| Err("the capture thread failed".into())), tell);
-                tell(&format!("  playback meanwhile: block {:.2} ms, empty {}", playback.block, playback.empty));
+                tell(&format!("  playback meanwhile: block {:.2} ms, empty {} times", playback.block, playback.empty));
             }
             Err(error) => tell(&format!("  does not work: {error}")),
         }
@@ -357,6 +368,9 @@ fn tell_capture(captured: Result<Capture>, tell: &mut dyn FnMut(&str)) {
         "  {} packets, {} silent, {} gaps, {} waits without answer, {} empty answers",
         captured.packets, captured.silent, captured.gaps, captured.timeouts, captured.empty_events
     ));
+    if let Some(block) = captured.engine_block {
+        tell(&format!("  block of the Windows sound engine: {block:.2} ms"));
+    }
     if !captured.block.is_empty() {
         tell(&format!("  packet length: {}", captured.block));
         tell(&format!("  time between packets: {}", captured.wait));

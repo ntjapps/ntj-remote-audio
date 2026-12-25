@@ -117,6 +117,9 @@ struct Shared {
 }
 
 fn receive_packets(socket: &UdpSocket, mut packets: Producer<Arrived>, epoch: Instant, shared: &Shared) {
+    // Without it only the arrival times are less exact.
+    #[cfg(windows)]
+    let _priority = crate::windows::SoundPriority::new();
     // One byte more than allowed, to notice packets that are too long.
     let mut buffer = [0; MAX_PACKET_BYTES + 1];
     let mut last = None;
