@@ -55,6 +55,7 @@ fn sound_and_reports_go_both_ways() {
     });
     device.join().unwrap();
     assert_eq!(monitor.link(), Link::OutputStopped);
+    assert_eq!(monitor.latest().unwrap().peak, 0.0, "an old level looks like sound");
     assert!(events.contains(&Event::OtherVersion));
     assert!(events.iter().any(|event| matches!(event, Event::Dropout { stopped: true, .. })), "{events:?}");
 }

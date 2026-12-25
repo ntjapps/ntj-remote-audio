@@ -1,6 +1,7 @@
 //! What the window remembers between two starts: a small text file with one `name=value` per line.
 
-use crate::session::Output;
+use crate::session::{Job, Output, Sound};
+use std::fs::{File, TryLockError};
 use std::path::PathBuf;
 
 const FILE: &str = "settings.txt";
@@ -18,6 +19,17 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// What this PC does with these settings. None: not chosen yet.
+    pub fn job(&self, test: bool) -> Option<Job> {
+        let sound = match &self.output {
+            _ if test => Sound::Test,
+            Some(output) => Sound::Output(output.clone()),
+            None => Sound::Standard,
+        };
+        let address = || self.address.trim().to_owned();
+        self.sends.map(|sends| if sends { Job::Send(sound, address()) } else { Job::Play(sound) })
+    }
+
     fn read(text: &str) -> Self {
         let mut settings = Self::default();
         let (mut name, mut id) = (String::new(), String::new());
@@ -61,6 +73,22 @@ impl Settings {
         let new = folder.join("settings.new");
         std::fs::write(&new, self.write())?;
         std::fs::rename(new, folder.join(FILE))
+    }
+}
+
+/// Keeps this program marked as open while it exists.
+pub struct Claim(#[expect(dead_code, reason = "holds the lock on the file")] Option<File>);
+
+/// Marks this program as open. None: it is open already. Other problems are ignored, as they must not prevent sound.
+pub fn claim() -> Option<Claim> {
+    let open = |folder: PathBuf| {
+        std::fs::create_dir_all(&folder).ok()?;
+        File::options().create(true).append(true).open(folder.join("open.lock")).ok()
+    };
+    let Some(file) = folder().and_then(open) else { return Some(Claim(None)) };
+    match file.try_lock() {
+        Err(TryLockError::WouldBlock) => None,
+        _ => Some(Claim(Some(file))),
     }
 }
 

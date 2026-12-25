@@ -44,6 +44,8 @@ Full events of four hours, about a minute: `cargo test --release -- --ignored`.
   output (Wine cannot capture an output). Playback had a gap about every 20 s there, with any buffer size; probably Wine, not proven.
   When the sound system was stopped and started again, both sides told it and came back alone.
   **Never tested: real Windows devices, capture of an output, small blocks.**
+- The window: when it failed on purpose, the sound went on in a console. But it is one process: a crash inside a graphics driver would stop
+  the sound too. Not seen; a separate process for the sound would prevent it.
 - Repeats cover short losses. No program can cover a network that stays full.
 
 ## Order of work
@@ -54,7 +56,7 @@ Full events of four hours, about a minute: `cargo test --release -- --ignored`.
 4. Windows capture and playback, including devices that disappear and come back. Written; the owner now tries it on both PCs
    and measures the devices ("Tests" in the window), and sends back `ntj-remote-audio-log.txt` from both.
 5. Trial on the real PCs for the length of a full event, next to the present setup.
-6. ~~A native Rust window.~~ Done before the trial, as the owner asked. Tried by mouse under Wine. Left: the user's guide with pictures,
+6. ~~A native Rust window.~~ Done before the trial, as the owner asked. Tried by mouse under Wine; it opens on the Windows build machine. Left: the user's guide with pictures,
    start together with Windows, a release with a zip.
 7. macOS and Linux sound devices.
 

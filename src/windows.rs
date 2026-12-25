@@ -12,7 +12,7 @@ use wasapi::{AudioClient, DeviceEnumerator, Direction, StreamMode, TimingMode, W
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole, CONSOLE_MODE, ENABLE_EXTENDED_FLAGS, ENABLE_QUICK_EDIT_MODE,
-    GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+    GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
@@ -26,10 +26,20 @@ use windows::core::w;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-/// Connects to the console that started this program, if there is one: a program with a window has none of its own.
-pub fn use_console_of_caller() {
+/// Connects to the console that started this program: a program with a window has none of its own. Opens one if there is
+/// none and the output does not go to a file or another program either. Returns whether it opened one.
+pub fn find_console() -> bool {
     // SAFETY: takes only a number. It fails without harm when there is no such console or one is already there.
-    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok() {
+        return false;
+    }
+    // SAFETY: takes only a number, and the handle is not used.
+    let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if output.is_ok_and(|handle| !handle.is_invalid()) {
+        return false;
+    }
+    open_console();
+    true
 }
 
 /// Opens a console window.
@@ -237,7 +247,8 @@ struct Capture {
 }
 
 /// Captures what an output plays, for the given time.
-fn capture(id: &str, time: Duration) -> Result<Capture> {
+/// Measures for some time, or until `stop` is set.
+fn capture(id: &str, time: Duration, stop: &AtomicBool) -> Result<Capture> {
     initialize_mta().ok()?;
     let _priority = SoundPriority::new();
     let (mut client, format) = open(id)?;
@@ -254,7 +265,7 @@ fn capture(id: &str, time: Duration) -> Result<Capture> {
         client.get_current_shared_mode_engine_period().ok().map(|(_, frames)| milliseconds(frames, &format));
     let start = Instant::now();
     let mut last = start;
-    while start.elapsed() < time {
+    while start.elapsed() < time && !stop.load(Ordering::Relaxed) {
         if ready.wait_for_event(100).is_err() {
             result.timeouts += 1;
         }
@@ -313,10 +324,11 @@ pub fn find_output(number: Option<usize>) -> Result<(String, String)> {
     Ok((device.get_friendlyname()?, device.get_id()?))
 }
 
-/// Measures an output and writes the result with `tell`. None is the standard output.
-pub fn check(id: Option<String>, time: Duration, tell: &mut dyn FnMut(&str)) -> Result<()> {
+/// Measures an output and writes the result with `tell`, until the end or until `stop` is set. None is the standard
+/// output.
+pub fn check(id: Option<String>, time: Duration, stop: &AtomicBool, tell: &mut dyn FnMut(&str)) -> Result<()> {
     tell(&format!("Sound check, version {}. It plays only silence", env!("CARGO_PKG_VERSION")));
-    let result = check_device(id, time, tell);
+    let result = check_device(id, time, stop, tell);
     if let Err(error) = &result {
         tell(&format!("The check stopped: {error}"));
     }
@@ -324,7 +336,7 @@ pub fn check(id: Option<String>, time: Duration, tell: &mut dyn FnMut(&str)) -> 
     result
 }
 
-fn check_device(id: Option<String>, time: Duration, tell: &mut dyn FnMut(&str)) -> Result<()> {
+fn check_device(id: Option<String>, time: Duration, stop: &AtomicBool, tell: &mut dyn FnMut(&str)) -> Result<()> {
     initialize_mta().ok()?;
     let id = match id {
         Some(id) => id,
@@ -357,16 +369,25 @@ fn check_device(id: Option<String>, time: Duration, tell: &mut dyn FnMut(&str)) 
 
     // The smallest blocks come last, in case they have an effect that stays for a while.
     tell("CAPTURE of this output, nothing else open");
-    tell_capture(capture(&id, time), tell);
+    tell_capture(capture(&id, time, stop), tell);
+    let wait = || {
+        let start = Instant::now();
+        while start.elapsed() < time && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
     for (name, block) in [("normal", Block::Normal), ("smallest", Block::Smallest)] {
+        if stop.load(Ordering::Relaxed) {
+            return Err("ended early".into());
+        }
         tell(&format!("PLAYBACK, {name} blocks"));
-        match with_silence(&id, block, || std::thread::sleep(time)) {
+        match with_silence(&id, block, wait) {
             Ok(((), playback)) => tell_playback(&playback, tell),
             Err(error) => tell(&format!("  does not work: {error}")),
         }
         tell(&format!("CAPTURE of this output, while it plays silence in {name} blocks"));
         // The capture has its own thread too, as in the real program.
-        let work = || std::thread::scope(|scope| scope.spawn(|| capture(&id, time)).join());
+        let work = || std::thread::scope(|scope| scope.spawn(|| capture(&id, time, stop)).join());
         match with_silence(&id, block, work) {
             Ok((captured, playback)) => {
                 tell_capture(captured.unwrap_or_else(|_| Err("the capture thread failed".into())), tell);

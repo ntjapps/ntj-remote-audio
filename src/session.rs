@@ -31,6 +31,7 @@ const STALE: Duration = Duration::from_secs(2);
 /// A dropout stays in the large state for this long.
 const RECENT: Duration = Duration::from_secs(5);
 const LINES: usize = 300;
+const REMOTE_TEST: &str = "ONLY A TEST on the sound PC: nothing is played";
 
 /// A sound output.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +83,10 @@ pub struct Status {
     pub role: Role,
     /// Without the sound devices of this PC.
     pub test: bool,
+    /// The sound PC only runs a test and plays nothing.
+    pub remote_test: bool,
+    /// The address of the sound PC is not found yet.
+    pub looking: bool,
     pub started: Instant,
     /// Last sign of life of the watching thread.
     pub updated: Instant,
@@ -107,6 +112,8 @@ impl Status {
         Self {
             role,
             test: false,
+            remote_test: false,
+            looking: false,
             started: now,
             updated: now,
             link: None,
@@ -124,12 +131,21 @@ impl Status {
     pub fn state(&self, now: Instant) -> (Mood, String) {
         match (&self.ended, self.role) {
             (Some(Err(error)), _) => return (Mood::Bad, format!("STOPPED: {error}")),
-            (Some(Ok(())), Role::Check) => return (Mood::Good, "The check is finished".to_owned()),
+            (Some(Ok(())), Role::Check) => {
+                return (Mood::Attention, "The check is finished. See the messages below".to_owned());
+            }
             (Some(Ok(())), _) => return (Mood::Attention, "Stopped".to_owned()),
             (None, Role::Check) => return (Mood::Attention, "Checking. This takes about a minute".to_owned()),
             (None, _) => {}
         }
         let after = |moment: Instant| now.saturating_duration_since(moment);
+        if self.looking {
+            return if after(self.started) < STALE {
+                (Mood::Attention, "Looking for the sound PC".to_owned())
+            } else {
+                (Mood::Bad, "NO SOUND: the address of the sound PC cannot be found. Check it".to_owned())
+            };
+        }
         if after(self.updated) > STALE {
             return (Mood::Bad, "NO SOUND: this program hangs. Start it again".to_owned());
         }
@@ -153,6 +169,9 @@ impl Status {
             Link::OutputStopped | Link::NoPackets | Link::NoInput | Link::Broken => Mood::Bad,
         };
         let dropped = self.last_dropout.as_ref().is_some_and(|(_, moment, _)| after(*moment) < RECENT);
+        if mood == Mood::Good && self.remote_test {
+            return (Mood::Attention, REMOTE_TEST.to_owned());
+        }
         if mood == Mood::Good && self.test {
             // This must never look like the real sound.
             let what = if self.role == Role::Send { "a test tone is sent" } else { "nothing is played" };
@@ -204,6 +223,12 @@ impl Session {
                     log.line(&error);
                 }
                 let result = run(job, &mut log, &end);
+                // The check has told it already.
+                if let Err(error) = &result
+                    && role != Role::Check
+                {
+                    log.line(&format!("STOPPED: {error}"));
+                }
                 lock(&status).ended = Some(result.map_err(|error| error.to_string()));
             }
         });
@@ -251,22 +276,25 @@ fn lock(status: &Mutex<Status>) -> MutexGuard<'_, Status> {
 fn run(job: Job, log: &mut Log, end: &End) -> Result<()> {
     match job {
         Job::Play(sound) => {
-            let (player, monitor) = listen(DEFAULT_PORT, log)?;
-            match sound {
-                Sound::Test => play_simulated(player, monitor, 480, 0, log, end).map(drop),
-                sound => play_on_device(player, monitor, &output(sound)?, true, log, end),
+            let (player, mut monitor) = listen(DEFAULT_PORT, log)?;
+            if sound == Sound::Test {
+                return play_simulated(player, monitor, 480, 0, log, end).map(drop);
             }
+            // Tells the sending PC that nothing is played yet.
+            let output = output(sound, log, end, || monitor.poll(|_| {}))?;
+            output.map_or(Ok(()), |output| play_on_device(player, monitor, &output, true, log, end))
         }
         Job::Send(sound, address) => {
             let Some(to) = resolve_patiently(&address, log, end) else { return Ok(()) };
-            match sound {
-                Sound::Test => send_tone(to, 440.0, Settings::default(), log, end),
-                sound => send_from_device(to, &output(sound)?, false, Settings::default(), log, end),
+            if sound == Sound::Test {
+                return send_tone(to, 440.0, Settings::default(), log, end);
             }
+            let output = output(sound, log, end, || {})?;
+            output.map_or(Ok(()), |output| send_from_device(to, &output, false, Settings::default(), log, end))
         }
         Job::Check(sound) => {
             let id = if let Sound::Output(output) = sound { Some(output.id) } else { None };
-            check(id, Duration::from_secs(8), log)
+            check(id, Duration::from_secs(8), log, end)
         }
     }
 }
@@ -274,35 +302,60 @@ fn run(job: Job, log: &mut Log, end: &End) -> Result<()> {
 /// The name may be known only later, for example while the network starts together with the PC.
 fn resolve_patiently(address: &str, log: &mut Log, end: &End) -> Option<SocketAddr> {
     let mut told = false;
+    log.status().looking = true;
     while !end.reached() {
-        match resolve(address) {
-            Ok(to) => return Some(to),
-            Err(_) if !told => {
-                // The address stays out of the file.
-                log.line("NO SOUND: the address of the sound PC could not be used. Trying again");
-                told = true;
-            }
-            Err(_) => {}
+        if let Ok(to) = resolve(address) {
+            let mut status = log.status();
+            status.looking = false;
+            status.started = Instant::now();
+            status.updated = Instant::now();
+            return Some(to);
         }
-        let next = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < next && !end.reached() {
-            log.status().updated = Instant::now();
-            std::thread::sleep(Duration::from_millis(100));
+        if !told {
+            // The address stays out of the file.
+            log.line("NO SOUND: the address of the sound PC cannot be found. Trying again");
+            told = true;
         }
+        wait_a_second(log, end, || {});
     }
     None
 }
 
-#[cfg(windows)]
-fn output(sound: Sound) -> Result<Output> {
-    match sound {
-        Sound::Output(output) => Ok(output),
-        _ => find_output(None),
+/// Calls `also` about ten times.
+fn wait_a_second(log: &mut Log, end: &End, mut also: impl FnMut()) {
+    let next = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < next && !end.reached() {
+        log.status().updated = Instant::now();
+        also();
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
+/// The output for a job. Waits until there is a standard output, for example while the PC starts. Then it stays the same.
+/// None: the job was stopped.
+#[cfg(windows)]
+fn output(sound: Sound, log: &mut Log, end: &End, mut also: impl FnMut()) -> Result<Option<Output>> {
+    if let Sound::Output(output) = sound {
+        return Ok(Some(output));
+    }
+    let mut told = false;
+    while !end.reached() {
+        let error = match find_output(None) {
+            Ok(output) => return Ok(Some(output)),
+            Err(error) => error.to_string(),
+        };
+        if !told {
+            log.line(&format!("SOUND DEVICE FAILED, trying again: {error}"));
+            log.status().device = Some(Err(error));
+            told = true;
+        }
+        wait_a_second(log, end, &mut also);
+    }
+    Ok(None)
+}
+
 #[cfg(not(windows))]
-fn output(_: Sound) -> Result<Output> {
+fn output(_: Sound, _: &mut Log, _: &End, _: impl FnMut()) -> Result<Option<Output>> {
     Err(ONLY_WINDOWS.into())
 }
 
@@ -334,12 +387,12 @@ pub fn outputs() -> Result<Vec<Output>> {
 
 /// Measures an output, by its identity. None is the standard output. `time` is for each part.
 #[cfg(windows)]
-pub fn check(id: Option<String>, time: Duration, log: &mut Log) -> Result<()> {
-    crate::windows::check(id, time, &mut |line| log.line(line))
+pub fn check(id: Option<String>, time: Duration, log: &mut Log, end: &End) -> Result<()> {
+    crate::windows::check(id, time, &end.stop, &mut |line| log.line(line))
 }
 
 #[cfg(not(windows))]
-pub fn check(_: Option<String>, _: Duration, _: &mut Log) -> Result<()> {
+pub fn check(_: Option<String>, _: Duration, _: &mut Log, _: &End) -> Result<()> {
     Err("this check is only for Windows".into())
 }
 
@@ -480,13 +533,14 @@ pub fn play_on_device(
 /// Receives without a sound device. Returns the first samples, at most `keep`.
 pub fn play_simulated(
     player: Player,
-    monitor: Monitor,
+    mut monitor: Monitor,
     block: usize,
     keep: usize,
     log: &mut Log,
     end: &End,
 ) -> Result<Vec<f32>> {
     log.line("Test without a sound device: the sound is measured, not played");
+    monitor.only_test();
     let output = simulate_output(player, block, keep, end.clone())?;
     watch_receiver(monitor, log, end, |_| {});
     output.join().map_err(|_| "the output thread failed".into())
@@ -685,12 +739,14 @@ fn watch_sender(
             Remote::Answer(report) => Some(report),
         };
         let now = report.map(|report| report.link);
+        let test = report.is_some_and(|report| report.test);
         let level = status.take_peak();
         peak = peak.max(level);
         {
             let mut shared = log.status();
             shared.updated = Instant::now();
             shared.link = now;
+            shared.remote_test = test;
             // Falls slowly, so that it can be read.
             shared.peak = level.max(shared.peak * 0.8);
             shared.details = report.map_or_else(String::new, |report| {
@@ -713,10 +769,11 @@ fn watch_sender(
             }
         }
         // The first answer takes a moment.
-        if shown != Some(now) && (now.is_some() || start.elapsed() > Duration::from_secs(1)) {
-            shown = Some(now);
+        if shown != Some((now, test)) && (now.is_some() || start.elapsed() > Duration::from_secs(1)) {
+            shown = Some((now, test));
             log.line(&match now {
                 None => "NO SOUND: the sound PC does not answer".to_owned(),
+                Some(Link::Sound) if test => REMOTE_TEST.to_owned(),
                 Some(link) => format!("Sound PC: {}", describe(link)),
             });
         }
@@ -762,12 +819,28 @@ fn decibels(level: f32) -> String {
     if level < 0.001 { "below -60 dB".to_owned() } else { format!("{:.0} dB", 20.0 * level.log10()) }
 }
 
-/// Address of this PC on its main network. Shown on the screen only, never logged.
-pub fn own_address() -> Option<IpAddr> {
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+/// IPv4 addresses of this PC, the one of its main network first. Shown on the screen only, never logged. Can take a moment.
+pub fn own_addresses() -> Vec<IpAddr> {
+    let mut addresses = Vec::new();
     // Sends nothing: it only chooses the network. This address is for documentation and belongs to nobody.
-    socket.connect("192.0.2.1:9").ok()?;
-    Some(socket.local_addr().ok()?.ip())
+    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0")
+        && socket.connect("192.0.2.1:9").is_ok()
+        && let Ok(address) = socket.local_addr()
+    {
+        addresses.push(address.ip());
+    }
+    // A cable straight to the other PC has no way to other networks, so the above does not find it. This name is
+    // Windows' own for all addresses of this PC.
+    if cfg!(windows)
+        && let Ok(all) = ("..localmachine", 0).to_socket_addrs()
+    {
+        for address in all.map(|address| address.ip()) {
+            if address.is_ipv4() && !address.is_loopback() && !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+    }
+    addresses
 }
 
 #[cfg(test)]
@@ -792,8 +865,12 @@ mod tests {
             assert_eq!(mood(&Status { ended: Some(Err("fault".into())), ..good.clone() }, now), Mood::Bad);
             assert_eq!(mood(&Status { ended: Some(Ok(())), ..good.clone() }, now), Mood::Attention);
             assert_eq!(mood(&Status { test: true, ..good.clone() }, now), Mood::Attention, "only a test");
+            assert_eq!(mood(&Status { remote_test: true, ..good.clone() }, now), Mood::Attention, "nothing is played");
+            assert_eq!(mood(&Status { looking: true, ..good.clone() }, now + STALE), Mood::Bad, "wrong address");
             let dropped = Some((String::new(), now, String::new()));
             assert_eq!(mood(&Status { last_dropout: dropped, ..good.clone() }, now), Mood::Attention);
+            let checked = Status { role: Role::Check, ended: Some(Ok(())), ..good.clone() };
+            assert_eq!(mood(&checked, now), Mood::Attention, "green is only for sound");
             let started = now - Duration::from_secs(3);
             assert_eq!(mood(&Status { link: None, started, ..good }, now), Mood::Bad, "no answer");
         }

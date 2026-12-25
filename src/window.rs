@@ -3,6 +3,7 @@
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Layout, RichText, Stroke, Vec2, ViewportCommand};
 use remote_audio::session::{self, Job, Mood, Output, Role, Session, Sound, Status};
 use remote_audio::settings::Settings;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -18,8 +19,17 @@ const NEUTRAL: Color32 = Color32::from_rgb(60, 64, 72);
 /// The running job. It lives outside the window, so that the sound goes on when the window fails.
 pub type Running = Arc<Mutex<Option<Session>>>;
 
-/// Shows the window until it is closed. `limit` closes it by itself, for tests. Returns whether anything was drawn.
-pub fn show(running: &Running, log: &str, notes: &[String], limit: Option<Duration>) -> Result<(), String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    /// Another copy runs: this one only says so.
+    AlreadyOpen,
+    /// Closes by itself after this time and starts nothing.
+    Test(Duration),
+}
+
+/// Shows the window until it is closed. Returns what drew it and what did not work before. An error means that nothing did.
+pub fn show(running: &Running, log: &str, notes: &[String], mode: Mode) -> Result<String, String> {
     let mut problems = Vec::new();
     // Windows without a graphics driver, also over remote desktop, has no usable OpenGL, but always Direct3D.
     #[cfg(windows)]
@@ -47,13 +57,16 @@ pub fn show(running: &Running, log: &str, notes: &[String], limit: Option<Durati
                     style.visuals.override_text_color = Some(Color32::from_gray(225));
                 });
                 context.egui_ctx.set_zoom_factor(1.15);
-                Ok(Box::new(Window::new(running, drawn, log, notes, limit)))
+                Ok(Box::new(Window::new(running, drawn, log, notes, mode)))
             }
         };
         let run = || eframe::run_native("ntj-remote-audio", options, Box::new(create));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
         let problem = match result {
-            Ok(Ok(())) if drawn.load(Ordering::Relaxed) => return Ok(()),
+            Ok(Ok(())) if drawn.load(Ordering::Relaxed) => {
+                problems.insert(0, format!("{renderer:?} works"));
+                return Ok(problems.join("; "));
+            }
             Ok(Ok(())) => "nothing was drawn".to_owned(),
             Ok(Err(error)) => error.to_string(),
             Err(_) => "the window has a fault".to_owned(),
@@ -63,60 +76,62 @@ pub fn show(running: &Running, log: &str, notes: &[String], limit: Option<Durati
     Err(problems.join("; "))
 }
 
+type Outputs = Result<Vec<Output>, String>;
+
 struct Window {
     running: Running,
     drawn: Arc<AtomicBool>,
     log: String,
     notes: Vec<String>,
-    close_at: Option<Instant>,
+    mode: Mode,
+    opened: Instant,
     settings: Settings,
     /// Uses no sound devices.
     test: bool,
-    outputs: Result<Vec<Output>, String>,
-    new_outputs: mpsc::Receiver<Result<Vec<Output>, String>>,
+    outputs: Outputs,
+    /// Addresses of this PC.
+    addresses: Vec<IpAddr>,
+    lists: mpsc::Receiver<(Outputs, Vec<IpAddr>)>,
     /// Asks for a new list. Closed when the window ends, which ends the thread too.
     list: mpsc::Sender<()>,
     listed: Instant,
-    address: Option<std::net::IpAddr>,
     problem: Option<String>,
     ask_to_close: bool,
     may_close: bool,
 }
 
 impl Window {
-    fn new(running: Running, drawn: Arc<AtomicBool>, log: String, notes: Vec<String>, limit: Option<Duration>) -> Self {
+    fn new(running: Running, drawn: Arc<AtomicBool>, log: String, notes: Vec<String>, mode: Mode) -> Self {
         let (list, asked) = mpsc::channel();
-        let (tell, new_outputs) = mpsc::channel();
+        let (tell, lists) = mpsc::channel();
         // A driver may take long to answer, and Windows wants another kind of thread for this than for a window.
         let spawned = std::thread::Builder::new().name("list".into()).spawn(move || {
             while asked.recv().is_ok() {
-                if tell.send(session::outputs().map_err(|error| error.to_string())).is_err() {
+                let outputs = session::outputs().map_err(|error| error.to_string());
+                if tell.send((outputs, session::own_addresses())).is_err() {
                     break;
                 }
             }
         });
-        let mut window = Self {
+        let window = Self {
             running,
             drawn,
             log,
             notes,
-            close_at: limit.map(|limit| Instant::now() + limit),
+            mode,
+            opened: Instant::now(),
             settings: Settings::load(),
             test: false,
             outputs: Ok(Vec::new()),
-            new_outputs,
+            addresses: Vec::new(),
+            lists,
             list,
             listed: Instant::now(),
-            address: session::own_address(),
             problem: spawned.err().map(|error| error.to_string()),
             ask_to_close: false,
             may_close: false,
         };
         let _ = window.list.send(());
-        // Not in a test of the window, and not when the first renderer failed after the start.
-        if window.settings.running && limit.is_none() && window.with_session(|session| session.is_none()) {
-            window.start();
-        }
         window
     }
 
@@ -124,20 +139,8 @@ impl Window {
         work(&mut self.running.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn sound(&self) -> Sound {
-        match &self.settings.output {
-            _ if self.test => Sound::Test,
-            Some(output) => Sound::Output(output.clone()),
-            None => Sound::Standard,
-        }
-    }
-
     fn start(&mut self) {
-        let job = match self.settings.sends {
-            Some(true) => Job::Send(self.sound(), self.settings.address.trim().to_owned()),
-            Some(false) => Job::Play(self.sound()),
-            None => return,
-        };
+        let Some(job) = self.settings.job(self.test) else { return };
         // A test does not start by itself the next time.
         self.save(!self.test);
         self.start_job(job);
@@ -153,12 +156,11 @@ impl Window {
     }
 
     fn refresh(&mut self) {
-        if let Some(outputs) = self.new_outputs.try_iter().last() {
-            self.outputs = outputs;
+        if let Some(lists) = self.lists.try_iter().last() {
+            (self.outputs, self.addresses) = lists;
         }
         if self.listed.elapsed() > LIST_EVERY {
             self.listed = Instant::now();
-            self.address = session::own_address();
             let _ = self.list.send(());
         }
     }
@@ -212,7 +214,8 @@ impl Window {
         ui.collapsing("Tests", |ui| {
             ui.checkbox(&mut self.test, "Test the network without sound devices (set this on both PCs)");
             if ui.button("Measure this sound output (1 minute, plays only silence)").clicked() {
-                self.start_job(Job::Check(self.sound()));
+                let output = self.settings.output.clone();
+                self.start_job(Job::Check(output.map_or(Sound::Standard, Sound::Output)));
             }
         });
     }
@@ -281,23 +284,25 @@ impl Window {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label("Address for the other PC:");
-                match self.address {
-                    Some(address) => {
-                        ui.label(RichText::new(address.to_string()).size(22.0).strong().monospace());
-                    }
-                    None => {
-                        ui.label("no network");
-                    }
+                for address in &self.addresses {
+                    ui.label(RichText::new(address.to_string()).size(22.0).strong().monospace());
+                }
+                if self.addresses.is_empty() {
+                    ui.label("not found. The command ipconfig shows it");
                 }
             });
-            let hint = "With more than one network (cable, Wi-Fi, VPN): use the address of the cable to the other PC.";
-            ui.label(RichText::new(hint).size(13.0));
+            if self.addresses.len() > 1 {
+                ui.label(RichText::new("Use the address of the cable to the other PC.").size(13.0));
+            }
         }
         ui.add_space(12.0);
         let text = if finished { "Back" } else { "Stop" };
         let button = wide_button(RichText::new(text).size(18.0), 38.0);
-        if in_full_width(ui, finished || !stopping, button).clicked() {
-            if status.role != Role::Check {
+        // An identity of its own: it must not inherit the keyboard from Start.
+        let clicked = ui.push_id("stop", |ui| in_full_width(ui, finished || !stopping, button).clicked()).inner;
+        if clicked {
+            // After a failure it still starts by itself the next time.
+            if status.role != Role::Check && !finished {
                 self.save(false);
             }
             self.with_session(|session| {
@@ -356,7 +361,7 @@ impl eframe::App for Window {
     /// Also runs while the window is hidden.
     fn logic(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
         context.request_repaint_after(REPAINT);
-        if self.close_at.is_some_and(|at| Instant::now() >= at) {
+        if matches!(self.mode, Mode::Test(time) if self.opened.elapsed() >= time) {
             self.may_close = true;
             context.send_viewport_cmd(ViewportCommand::Close);
         }
@@ -377,7 +382,7 @@ impl eframe::App for Window {
         });
         // The user stopped it: nothing more to show.
         let shown = match shown {
-            Some((Status { role: Role::Play | Role::Send, .. }, true, true)) => {
+            Some((_, true, true)) => {
                 self.with_session(|session| *session = None);
                 None
             }
@@ -387,6 +392,12 @@ impl eframe::App for Window {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 for note in self.notes.iter().chain(&self.problem) {
                     ui.colored_label(ui.visuals().warn_fg_color, note);
+                }
+                if self.mode == Mode::AlreadyOpen {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("This program is open already.").size(22.0).strong());
+                    ui.label("Look for it in the taskbar. You can close this window.");
+                    return;
                 }
                 match &shown {
                     Some((status, stopping, finished)) => self.show_job(ui, status, *stopping, *finished),

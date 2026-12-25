@@ -8,7 +8,7 @@ mod window;
 use remote_audio::network::DEFAULT_PORT;
 use remote_audio::packet::Codec;
 use remote_audio::sender::Settings;
-use remote_audio::session::{self, End, Log, Result, Role, Status, listen, resolve};
+use remote_audio::session::{self, End, Log, Result, Role, Session, Status, listen, resolve};
 use remote_audio::{CHANNELS, SAMPLE_RATE};
 use std::fs::File;
 use std::io::Write;
@@ -43,15 +43,34 @@ Sends the sound of one PC straight to another. Without options it opens a window
 
   All:
       --seconds N       stop after this time; for check, the time of each part
-      --log FILE        add all messages to this file too";
+      --log FILE        add all messages to this file too
+
+In a command prompt of Windows, put \"start /wait\" before it to wait for the end";
 
 fn main() -> ExitCode {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    // A console that this program opened closes with it, so its last text needs a pause.
+    let mut own_console = false;
     #[cfg(windows)]
-    if !arguments.is_empty() {
-        remote_audio::windows::use_console_of_caller();
+    if let Some(command) = arguments.first() {
+        // The shell does not wait for a program with a window: both would read the same keyboard.
+        if command == "menu" {
+            remote_audio::windows::open_console();
+        } else {
+            own_console = remote_audio::windows::find_console();
+        }
         remote_audio::windows::ignore_clicks_into_console();
     }
+    #[cfg(not(windows))]
+    let _ = &mut own_console;
+    let result = run(&mut arguments);
+    if own_console {
+        ask("\nPress Enter to close.");
+    }
+    result
+}
+
+fn run(arguments: &mut Vec<String>) -> ExitCode {
     if arguments.iter().any(|argument| matches!(argument.as_str(), "-h" | "--help" | "help")) {
         println!("{HELP}");
         return ExitCode::SUCCESS;
@@ -66,10 +85,10 @@ fn main() -> ExitCode {
     }
     notes.iter().for_each(|note| println!("Note: {note}"));
     let result = match arguments.remove(0).as_str() {
-        "receive" => receive(Options(arguments)),
-        "send" => send(Options(arguments)),
-        "check" => check(Options(arguments)),
-        "window" => test_window(Options(arguments)),
+        "receive" => receive(Options(std::mem::take(arguments))),
+        "send" => send(Options(std::mem::take(arguments))),
+        "check" => check(Options(std::mem::take(arguments))),
+        "window" => test_window(Options(std::mem::take(arguments))),
         "menu" => {
             menu(&notes);
             Ok(())
@@ -91,8 +110,20 @@ fn open_window(mut notes: Vec<String>) {
     if runs_from_a_temporary_folder() {
         notes.push("Please unpack the zip file first, and start the program from the new folder.".to_owned());
     }
+    note_faults(log.clone());
+    // Two of them would disturb each other. Kept until the end.
+    let claim = remote_audio::settings::claim();
     let running = window::Running::default();
-    let result = window::show(&running, &log, &notes, None);
+    let settings = remote_audio::settings::Settings::load();
+    // Before the window, so that no trouble with the window holds up the sound.
+    if claim.is_some()
+        && settings.running
+        && let Some(job) = settings.job(false)
+    {
+        *running.lock().unwrap_or_else(PoisonError::into_inner) = Some(Session::start(job, Some(log.clone())));
+    }
+    let mode = if claim.is_some() { window::Mode::Normal } else { window::Mode::AlreadyOpen };
+    let result = window::show(&running, &log, &notes, mode);
     let session = running.lock().unwrap_or_else(PoisonError::into_inner).take();
     let Err(error) = result else {
         if let Some(session) = session {
@@ -110,7 +141,6 @@ fn open_window(mut notes: Vec<String>) {
         remote_audio::windows::open_console();
         remote_audio::windows::ignore_clicks_into_console();
     }
-    println!("The window does not work on this PC: {error}\n");
     if let Ok(mut file) = open_log(&log) {
         file.line(&format!("The window does not work: {error}"));
     }
@@ -122,15 +152,32 @@ fn open_window(mut notes: Vec<String>) {
         }
         return;
     }
+    if claim.is_none() {
+        println!("This program is open already.");
+        ask("Press Enter to close.");
+        return;
+    }
     // The window may have changed how this thread uses Windows, so the menu gets a new one.
     let _ = std::thread::spawn(move || menu(&notes)).join();
+}
+
+/// Writes the place of a fault in the program to the log. There is no console that could show it.
+fn note_faults(log: String) {
+    std::panic::set_hook(Box::new(move |fault| {
+        let thread = std::thread::current().name().unwrap_or("?").to_owned();
+        let place = fault.location().map(|place| format!("{}:{}", place.file(), place.line())).unwrap_or_default();
+        if let Ok(mut file) = open_log(&log) {
+            file.line(&format!("FAULT in the program: thread {thread}, {place}"));
+        }
+    }));
 }
 
 fn test_window(mut options: Options) -> Result<()> {
     let seconds = options.number::<u64>("--seconds")?.unwrap_or(3);
     options.finish()?;
-    window::show(&window::Running::default(), &log_path(), &[], Some(Duration::from_secs(seconds)))?;
-    println!("The window works");
+    let drawn_by =
+        window::show(&window::Running::default(), &log_path(), &[], window::Mode::Test(Duration::from_secs(seconds)))?;
+    println!("The window works. {drawn_by}");
     Ok(())
 }
 
@@ -181,15 +228,11 @@ fn menu(notes: &[String]) {
             } else {
                 arguments.push("--simulate".to_owned());
             }
-            match session::own_address() {
-                Some(address) => println!(
-                    "\nType this address on the ProPresenter PC: {address}\nIf this PC has more than one network (cable, \
-                     Wi-Fi, VPN), use the address of the cable\nto the other PC. The command ipconfig shows them all."
-                ),
-                None => {
-                    println!("\nType the IPv4 address of this PC on the ProPresenter PC. The command ipconfig shows it")
-                }
-            }
+            println!("\nType this address on the ProPresenter PC:");
+            session::own_addresses().iter().for_each(|address| println!("  {address}"));
+            println!(
+                "If there are several, use the one of the cable to the other PC. The command ipconfig shows them too."
+            );
             println!("If Windows asks, allow access to the network. Close this window to stop.\n");
             receive(Options(arguments))
         }
@@ -258,7 +301,7 @@ fn check(mut options: Options) -> Result<()> {
     options.finish()?;
     let id = device.map(|number| session::find_output(Some(number))).transpose()?.map(|output| output.id);
     // The log tells what went wrong. A PC without a sound device is a result, not a fault of the check.
-    if let Err(error) = session::check(id, Duration::from_secs(seconds), &mut log)
+    if let Err(error) = session::check(id, Duration::from_secs(seconds), &mut log, &End::default())
         && !cfg!(windows)
     {
         return Err(error);

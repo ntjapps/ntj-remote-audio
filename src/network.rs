@@ -94,6 +94,7 @@ pub fn receive(port: u16) -> io::Result<(Player, Monitor)> {
         thread: Some(thread),
         snapshots,
         latest: None,
+        test: false,
         reported: None,
         link: Link::OutputStopped,
         first: true,
@@ -257,6 +258,7 @@ pub struct Monitor {
     thread: Option<JoinHandle<()>>,
     snapshots: Consumer<Snapshot>,
     latest: Option<Snapshot>,
+    test: bool,
     reported: Option<Instant>,
     link: Link,
     first: bool,
@@ -276,6 +278,11 @@ pub struct Monitor {
 impl Monitor {
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Tells the sender that this is only a test and nothing is played.
+    pub fn only_test(&mut self) {
+        self.test = true;
     }
 
     pub fn link(&self) -> Link {
@@ -299,7 +306,13 @@ impl Monitor {
         }
         let link = match self.latest {
             Some(snapshot) if now.saturating_duration_since(snapshot.time) < OUTPUT_TIMEOUT => snapshot.link,
-            _ => Link::OutputStopped,
+            _ => {
+                // An old level would look like sound.
+                if let Some(old) = &mut self.latest {
+                    old.peak = 0.0;
+                }
+                Link::OutputStopped
+            }
         };
         if link != self.link || self.first {
             self.first = false;
@@ -387,6 +400,7 @@ impl Monitor {
                 interruptions: counters.interruptions as u32,
                 slack_ms: self.latest.map_or(0.0, |snapshot| snapshot.slack_ms as f32),
                 peak: self.latest.map_or(0.0, |snapshot| snapshot.peak),
+                test: self.test,
             };
             // If it does not arrive, the sender notices.
             let _ = self.socket.send_to(&report.write(), to);
