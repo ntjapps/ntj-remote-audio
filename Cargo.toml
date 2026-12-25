@@ -17,6 +17,17 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 opusic-c = "1.6"
 rtrb = "0.3"
 
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.28"
+# The version that wasapi uses.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+] }
+
 # The simulations play many minutes of sound.
 [profile.test]
 opt-level = 2

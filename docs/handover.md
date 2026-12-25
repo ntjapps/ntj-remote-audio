@@ -18,13 +18,16 @@ Steps 1 to 3 are done. The design, the owner's answers and the research are in [
 | `src/codec.rs` | Decoding: Opus and uncompressed |
 | `src/network.rs` | UDP, threads, dropouts with their cause, state of the other PC |
 | `src/report.rs` | What the receiver tells the sender |
-| `src/main.rs` | Command line for tests, with a tone and a simulated sound device |
+| `src/windows.rs` | Windows: process settings, and the check that measures the sound devices |
+| `src/main.rs` | Menu and command line for tests, with a tone and a simulated sound device |
 | `tests/simulation.rs` | Simulated sender, network and sound devices: loss, jitter, stalls, clock drift, delay |
 | `tests/network.rs` | Both sides over real UDP on one machine |
 | `tests/no_allocation.rs` | The receiver never allocates |
 
-No sound devices and no window yet. Try it on two PCs: `receive` on one, `send ADDRESS` on the other. It measures the tone and plays nothing.
+The program plays and captures no sound yet, and has no window. Try it on two PCs: `receive` on one, `send ADDRESS` on the other. It measures the tone and plays nothing.
 Full events of four hours, about a minute: `cargo test --release -- --ignored`.
+
+`build.yml` makes the Windows program as an artifact.
 
 ## Known and not known
 
@@ -38,7 +41,8 @@ Full events of four hours, about a minute: `cargo test --release -- --ignored`.
 1. ~~Questions and `docs/design.md`.~~
 2. ~~Packet format, jitter buffer and drift correction, tested by simulation.~~
 3. ~~Opus, then a command line sender and receiver with a test tone. Log every dropout with its cause, outside the audio callback.~~
-4. Windows capture and playback, including devices that disappear and come back. Measure the block sizes first.
+4. Windows capture and playback, including devices that disappear and come back. Measure the block sizes first: the owner runs
+   the test program (`check`, or 1 in the menu) on both PCs and sends back `ntj-remote-audio-test.txt`.
 5. Trial on the real PCs for the length of a full event, next to the present setup.
 6. A native Rust window (`egui` suggested), a zip in `build.yml`, and the user's guide in `README.md`.
 7. macOS and Linux sound devices.

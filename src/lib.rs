@@ -11,6 +11,9 @@ pub mod receiver;
 pub mod report;
 pub mod resample;
 pub mod sender;
+pub mod statistics;
+#[cfg(windows)]
+pub mod windows;
 
 /// Samples per second, everywhere in the program.
 pub const SAMPLE_RATE: u32 = 48_000;

@@ -9,11 +9,17 @@ use std::error::Error;
 use std::fs::File;
 use std::io::Write;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const HELP: &str = "\
-Sends sound from one PC straight to another. Test version: no sound device yet.
+Sends sound from one PC straight to another. Test version: it plays no sound yet.
+
+Without options it shows a menu.
+
+  ntj-remote-audio check [options]     (Windows) measures the sound devices; plays only silence
+      --device N     number of the output in the list (default: the standard output)
 
   ntj-remote-audio receive [options]
       --port N       listen on this port (default 47810)
@@ -25,21 +31,30 @@ Sends sound from one PC straight to another. Test version: no sound device yet.
       --rate KBIT    Opus bit rate in kbit/s (default 192)
       --pcm          send without compression
 
-  Both:
-      --seconds N    stop after this time
+  All:
+      --seconds N    stop after this time; for check, the time of each part
       --log FILE     add all messages to this file too";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn main() -> ExitCode {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments.iter().any(|argument| matches!(argument.as_str(), "-h" | "--help" | "help")) || arguments.is_empty() {
+    if arguments.iter().any(|argument| matches!(argument.as_str(), "-h" | "--help" | "help")) {
         println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(windows)]
+    for problem in remote_audio::windows::prepare_process() {
+        println!("Note: {problem}");
+    }
+    if arguments.is_empty() {
+        menu();
         return ExitCode::SUCCESS;
     }
     let result = match arguments.remove(0).as_str() {
         "receive" => receive(Options(arguments)),
         "send" => send(Options(arguments)),
+        "check" => check(Options(arguments)),
         other => Err(format!("unknown command: {other}. Try --help").into()),
     };
     match result {
@@ -49,6 +64,89 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// For people who start the program with a double click.
+fn menu() {
+    // Next to the program, or where the system allows it.
+    let beside = std::env::current_exe().ok().and_then(|path| path.parent().map(|folder| folder.join(LOG_NAME)));
+    let writable = |path: &PathBuf| File::options().create(true).append(true).open(path).is_ok();
+    let log = beside.filter(writable).unwrap_or_else(|| std::env::temp_dir().join(LOG_NAME));
+    let log = log.display().to_string();
+    println!("Test version. It plays no sound that you can hear. Results are saved in:\n  {log}\n");
+    println!("  1  Check the sound devices of this PC (about 1 minute)");
+    println!("  2  Network test, sound PC: start this first");
+    println!("  3  Network test, ProPresenter PC: start this second\n");
+    let mut arguments = vec!["--log".to_owned(), log.clone()];
+    let result = match ask("Type 1, 2 or 3 and press Enter: ").as_str() {
+        "1" => {
+            #[cfg(windows)]
+            {
+                match remote_audio::windows::outputs() {
+                    Ok(outputs) => outputs.iter().enumerate().for_each(|(n, name)| println!("  {}  {name}", n + 1)),
+                    Err(error) => println!("Cannot list the sound outputs: {error}"),
+                }
+                let device = ask("Number of the output to check, or only Enter for the standard output: ");
+                if !device.is_empty() {
+                    arguments.extend(["--device".to_owned(), device]);
+                }
+            }
+            check(Options(arguments))
+        }
+        "2" => {
+            match own_address() {
+                Some(address) => println!("Type this address on the ProPresenter PC: {address}"),
+                None => {
+                    println!("Type the IPv4 address of this PC on the ProPresenter PC. The command ipconfig shows it")
+                }
+            }
+            println!("If Windows asks, allow access to the network. Close this window to end the test.\n");
+            receive(Options(arguments))
+        }
+        "3" => {
+            arguments.insert(0, ask("Address that the sound PC shows: "));
+            println!("Close this window to end the test.\n");
+            send(Options(arguments))
+        }
+        _ => Err("nothing chosen".into()),
+    };
+    if let Err(error) = result {
+        println!("Error: {error}");
+    }
+    ask(&format!("\nResults: {log}\nPress Enter to close."));
+}
+
+const LOG_NAME: &str = "ntj-remote-audio-test.txt";
+
+fn ask(question: &str) -> String {
+    print!("{question}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    line.trim().to_owned()
+}
+
+/// Address of this PC on its main network. Shown on the screen only, never logged.
+fn own_address() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    // Sends nothing: it only chooses the network. This address is for documentation and belongs to nobody.
+    socket.connect("192.0.2.1:9").ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+#[cfg(windows)]
+fn check(mut options: Options) -> Result<()> {
+    let device = options.number::<usize>("--device")?;
+    let seconds = options.number::<u64>("--seconds")?.unwrap_or(8).clamp(1, 600);
+    let mut log = Log::new(options.text("--log")?)?;
+    options.finish()?;
+    remote_audio::windows::check(device, Duration::from_secs(seconds), &mut |line| log.line(line));
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn check(_: Options) -> Result<()> {
+    Err("this check is only for Windows".into())
 }
 
 /// Arguments that were not used yet.

@@ -40,3 +40,21 @@ jobs:
       - name: Test
         if: ${{ !cancelled() }}
         run: cargo test --locked --workspace --no-fail-fast
+      # The build machines have no sound device: this only shows that the program starts and says so.
+      - name: Windows program
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --locked --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/ntj-remote-audio.exe, LICENSE dist
+          dist/ntj-remote-audio.exe check --seconds 1
+          exit $LASTEXITCODE
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ntj-remote-audio-windows
+          path: dist
+          if-no-files-found: error
+          retention-days: 14
