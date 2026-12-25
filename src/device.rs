@@ -134,12 +134,14 @@ impl OutputLevel {
         if waiting > 0 {
             return 0;
         }
-        // An exact number of blocks may have been used up without a gap; then only the time tells.
+        // An exact number of blocks may have been used up without a gap; then only the time tells: the device comes
+        // again, and finds nothing, one block after it took the last one.
         let blocks = f64::from(queued / self.block);
-        let gap = !queued.is_multiple_of(self.block) || elapsed > (blocks + 0.5) * f64::from(self.block);
+        let gap = !queued.is_multiple_of(self.block) || elapsed > (blocks + 0.95) * f64::from(self.block);
         self.gaps_when_full += u32::from(gap && self.wanted == self.size);
-        // Woken too late, or nearly. Keep more from now on; the receiver never lowers its delay again either.
-        self.wanted = (self.wanted + self.block / 2).min(self.size);
+        // Woken too late, or nearly. Keep one whole block more from now on, as only whole blocks help. The receiver never
+        // lowers its delay again either.
+        self.wanted = ((self.wanted / self.block + 1) * self.block + RESERVE).min(self.size);
         if gap { (elapsed - f64::from(queued)).max(1.0) as u32 } else { 0 }
     }
 }
@@ -243,12 +245,13 @@ mod tests {
         assert_eq!(level.check(624, 144, 480.0), 0);
         assert_eq!(level.wanted(), 624);
         assert_eq!(level.check(624, 0, 1000.0), 376, "the second block found only 3 ms");
-        assert_eq!(level.wanted(), 864);
+        assert_eq!(level.wanted(), 1104);
         assert_eq!(level.check(144, 0, 100.0), 1, "held up between looking and writing");
-        assert_eq!((level.wanted(), level.gaps_when_full()), (1104, 0));
+        assert_eq!((level.wanted(), level.gaps_when_full()), (1440, 0));
         // Exactly two blocks: used up without a gap, and with one.
         let mut level = OutputLevel::new(128, 256);
         assert_eq!(level.check(256, 0, 270.0), 0);
+        assert_eq!(level.check(256, 0, 370.0), 0, "late, but still in time");
         assert_eq!((level.wanted(), level.gaps_when_full()), (256, 0));
         assert_eq!(level.check(256, 0, 400.0), 144);
         assert_eq!(level.gaps_when_full(), 1);

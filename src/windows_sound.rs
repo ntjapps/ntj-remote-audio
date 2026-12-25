@@ -21,6 +21,8 @@ const MANY_GAPS: u32 = 3;
 const SOON: Duration = Duration::from_secs(10);
 /// A capture without sound for this long has failed: the silent stream alone gives sound all the time.
 const CAPTURE_STALLED: Duration = Duration::from_secs(2);
+/// The first sound may take longer.
+const CAPTURE_START: Duration = Duration::from_secs(5);
 /// The device must answer within this time.
 const ANSWER_MS: u32 = 200;
 /// The buffer for capture (200 ms). It does not add delay: all sound is read at once.
@@ -245,8 +247,6 @@ fn capture_device<S: FnMut(&[u8])>(
     let mut sound = Vec::with_capacity(SAMPLE_RATE as usize * CHANNELS);
     client.start_stream()?;
     let (block, _) = client.get_device_period()?;
-    let _ = news.send(News::Opened { block_ms: block as f64 / 1e4 });
-    status.open.store(true, Ordering::Relaxed);
     // Position after the last packet, its time stamp if it has one, and its length.
     let mut before: Option<(u64, Option<u64>, u32)> = None;
     let mut last = Instant::now();
@@ -262,6 +262,11 @@ fn capture_device<S: FnMut(&[u8])>(
                 break;
             }
             let now = Instant::now();
+            if before.is_none() {
+                // Only now it is sure that the device gives sound.
+                let _ = news.send(News::Opened { block_ms: block as f64 / 1e4 });
+                status.open.store(true, Ordering::Relaxed);
+            }
             let time = (!info.flags.timestamp_error).then_some(info.timestamp);
             if info.flags.data_discontinuity
                 && let Some((position, earlier, length)) = before
@@ -294,7 +299,8 @@ fn capture_device<S: FnMut(&[u8])>(
                 filling = true;
                 status.gaps.fetch_add(1, Ordering::Relaxed);
             }
-            if last.elapsed() > CAPTURE_STALLED || !silence.is_running() {
+            let patience = if before.is_none() { CAPTURE_START } else { CAPTURE_STALLED };
+            if last.elapsed() > patience || !silence.is_running() {
                 return Err("the output gives no sound, not even silence".into());
             }
         }
