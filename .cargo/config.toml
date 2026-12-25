@@ -1,0 +1,4 @@
+# One .exe without the Visual C++ redistributable. The cc crate follows this for C code (Opus) too.
+# A RUSTFLAGS environment variable would silently replace it: never set one.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

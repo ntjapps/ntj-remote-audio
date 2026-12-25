@@ -1,0 +1,20 @@
+[package]
+name = "ntj-remote-audio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Sends the sound of one Windows PC to others on the same network, at very low bandwidth"
+license = "Apache-2.0"
+repository = "https://github.com/ntjapps/ntj-remote-audio"
+readme = "README.md"
+publish = false
+
+[lib]
+name = "remote_audio"
+
+[dependencies]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
