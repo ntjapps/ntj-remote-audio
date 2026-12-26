@@ -3,7 +3,7 @@ name = "ntj-remote-audio"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Sends the sound of one Windows PC to others on the same network, at very low bandwidth"
+description = "Sends the sound of one PC straight to another on the same network, with little delay and bandwidth"
 license = "Apache-2.0"
 repository = "https://github.com/ntjapps/ntj-remote-audio"
 readme = "README.md"
@@ -13,6 +13,38 @@ publish = false
 name = "remote_audio"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
+opusic-c = "1.6"
+rtrb = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+# A second renderer, for PCs without OpenGL.
+eframe = { version = "0.38", default-features = false, features = ["wgpu_no_default_features"] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "std"] }
+wasapi = "0.28"
+# The version that wasapi uses.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+] }
+
+# The simulations play many minutes of sound.
+[profile.test]
+opt-level = 2
+
+# But not the many crates of the window: that takes long and helps no test.
+[profile.test.package."*"]
+opt-level = 0
+
+[profile.test.package.opusic-sys]
+opt-level = 2
+
+[profile.test.package.rtrb]
+opt-level = 2
 
 [profile.release]
 lto = "thin"
