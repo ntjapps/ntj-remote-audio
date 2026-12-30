@@ -39,7 +39,8 @@ Full events of four hours, about a minute: `cargo test --release -- --ignored`.
 
 `.circleci/config.yml` runs the Windows job of `build.yml` on CircleCI, as a second option: the main run stays on GitHub Actions.
 It does the format check, clippy, the tests and the release build, starts the program as `build.yml` does, and keeps it as a job
-artifact. There is no Linux or macOS job, and nothing is released. It runs on Windows Server 2022 (`build.yml`: 2025). Never run yet.
+artifact. There is no Linux or macOS job, and nothing is released. It runs on Windows Server 2025, as `build.yml` does. Never run yet.
+There is no `codemagic.yaml` either, as there is no macOS build yet.
 
 Manual only, because it costs credits: a push or a run without a parameter starts no job. Start it in the CircleCI web app: the
 project > Trigger Pipeline > choose the branch > parameter `target` = `windows`. A tag is started through the CircleCI API.
