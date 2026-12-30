@@ -1,0 +1,108 @@
+# The Windows part of .github/workflows/build.yml, as a second option: the main run stays on GitHub Actions.
+# Manual only, because minutes cost money: nothing runs on a push or on a schedule (target is "none" then, and no workflow matches).
+# Start it in the CircleCI web app: the project > Trigger Pipeline > choose the branch > Add +, parameter "target" = windows
+# > Run Pipeline. A tag is started through the CircleCI API.
+# Credits, estimated, not measured: about 20 min x 40 = 800. The Free plan has 30,000 a month in total and stops a job after
+# 1 hour. Logs and artifacts are public, as this repository is. The program is a job artifact; nothing is released.
+version: 2.1
+
+parameters:
+  target:
+    type: enum
+    enum: ["none", "windows"]
+    default: "none"
+
+jobs:
+  windows:
+    machine:
+      image: windows-server-2022-gui:current
+    resource_class: windows.medium
+    shell: powershell.exe -ExecutionPolicy Bypass
+    environment:
+      CARGO_TERM_COLOR: always
+    steps:
+      - checkout
+      - run:
+          name: Install Rust and find CMake
+          no_output_timeout: 10m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -UseBasicParsing -Uri https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe -OutFile "$env:TEMP\rustup-init.exe"
+            & "$env:TEMP\rustup-init.exe" -y --profile minimal --default-toolchain stable --component "clippy,rustfmt"
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed" }
+            & "$env:USERPROFILE\.cargo\bin\rustc.exe" --version
+            if ($LASTEXITCODE -ne 0) { throw "rustc does not run" }
+            # Opus is built with CMake: the one on PATH, or else the one that comes with Visual Studio.
+            $cmake = (Get-Command cmake.exe -ErrorAction SilentlyContinue).Source
+            if (-not $cmake) {
+              $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+              $cmake = & $vswhere -products * -find "**\CMake\bin\cmake.exe" | Select-Object -First 1
+            }
+            if (-not $cmake) { throw "this image has no CMake, which the build of Opus needs" }
+            & $cmake --version
+            if ($LASTEXITCODE -ne 0) { throw "cmake does not run" }
+            # Every later step is a new shell and loads this file.
+            $path = "$env:USERPROFILE\.cargo\bin;$(Split-Path $cmake)"
+            "`$env:PATH = '$path;' + `$env:PATH" | Set-Content -Encoding UTF8 "$env:USERPROFILE\ci-env.ps1"
+      - run:
+          name: Format check
+          command: |
+            $ErrorActionPreference = 'Stop'
+            . "$env:USERPROFILE\ci-env.ps1"
+            cargo fmt --all -- --check
+            if ($LASTEXITCODE -ne 0) { throw "the format check failed" }
+      - run:
+          name: Clippy
+          when: always
+          no_output_timeout: 15m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            . "$env:USERPROFILE\ci-env.ps1"
+            cargo clippy --locked --workspace --all-targets -- -D warnings
+            if ($LASTEXITCODE -ne 0) { throw "clippy failed" }
+      - run:
+          name: Test
+          when: always
+          no_output_timeout: 15m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            . "$env:USERPROFILE\ci-env.ps1"
+            cargo test --locked --workspace --no-fail-fast
+            if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+      # The build machines have no sound device: this only shows that the program says so,
+      # and that its window opens.
+      - run:
+          name: Windows program
+          no_output_timeout: 20m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            . "$env:USERPROFILE\ci-env.ps1"
+            cargo build --locked --release
+            if ($LASTEXITCODE -ne 0) { throw "the release build failed" }
+            New-Item -ItemType Directory dist | Out-Null
+            Copy-Item target/release/ntj-remote-audio.exe, LICENSE dist
+            # A program with a window does not hold up the shell, so wait for it.
+            foreach ($arguments in 'check --seconds 1', 'window --seconds 5') {
+              $run = Start-Process dist/ntj-remote-audio.exe $arguments -PassThru -NoNewWindow `
+                -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+              $null = $run.Handle
+              if (-not $run.WaitForExit(60000)) { $run.Kill(); throw "'$arguments' did not end" }
+              Get-Content out.txt, err.txt
+              if ($run.ExitCode) { throw "'$arguments' failed" }
+            }
+            Remove-Item dist/*.txt
+      - store_artifacts:
+          path: dist
+          destination: ntj-remote-audio-windows
+
+workflows:
+  windows:
+    when:
+      equal: ["windows", << pipeline.parameters.target >>]
+    jobs:
+      # Without a tag filter, a run of a tag would have no job.
+      - windows:
+          filters:
+            tags:
+              only: /.*/
