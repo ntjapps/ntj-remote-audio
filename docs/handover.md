@@ -22,16 +22,23 @@ Steps 1 to 3 are done, step 4 is written but not proven on a real sound device. 
 | `src/windows_sound.rs` | Windows: playback, and capture of what an output plays; opens a lost device again |
 | `src/windows.rs` | Windows: process settings, and the check that measures the sound devices |
 | `src/session.rs` | Runs a whole job on its own threads; status and log for window and command line |
+| `src/mcp.rs`, `src/mcp/` | Read-only MCP server (`ntj-remote-audio mcp`): messages, settings and simulation for an AI assistant |
+| `src/simulation.rs` | Simulated sender, network and sound devices, for the tests and the MCP server |
 | `src/settings.rs` | What the window remembers |
 | `src/window.rs` | The window (`eframe`); OpenGL first, Direct3D on Windows if that fails |
 | `src/main.rs` | Start; command line, and a text menu if no window opens; `--tone` and `--simulate` work without sound devices |
-| `tests/simulation.rs` | Simulated sender, network and sound devices: loss, jitter, stalls, clock drift, delay |
+| `tests/simulation.rs` | With the simulation: loss, jitter, stalls, clock drift, delay |
+| `tests/mcp.rs` | The MCP server as a program, over its standard input and output |
 | `tests/network.rs` | Both sides over real UDP on one machine |
 | `tests/no_allocation.rs` | The receiver never allocates |
 
 Without arguments the program opens the window; `--help` lists the commands. Without sound devices (also under "Tests" in the window):
 `receive --simulate` and `send ADDRESS --tone 440`; this measures the tone and plays nothing.
 Full events of four hours, about a minute: `cargo test --release -- --ignored`.
+
+`mcp` is a command of the same program, not a second one: the pipes that an MCP client gives reach also a program with a window. It is
+handled before anything that touches the console or the power settings. Tried with a `x86_64-pc-windows-gnu` build under Wine, not yet on
+Windows. The tools must stay read-only; new message texts that they count are in `src/mcp/text.rs`.
 
 `build.yml` makes the Windows program as an artifact.
 
