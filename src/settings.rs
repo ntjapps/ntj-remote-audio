@@ -60,6 +60,11 @@ impl Settings {
         text + &format!("address={}\nrunning={}\n", clean(&self.address), self.running)
     }
 
+    /// Where the settings are saved. None: this system names no folder for them.
+    pub fn file() -> Option<PathBuf> {
+        folder().map(|folder| folder.join(FILE))
+    }
+
     /// Without a readable file these are the settings of a first start.
     pub fn load() -> Self {
         let text = folder().and_then(|folder| std::fs::read_to_string(folder.join(FILE)).ok());

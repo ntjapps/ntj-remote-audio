@@ -8,8 +8,8 @@ mod window;
 use remote_audio::network::DEFAULT_PORT;
 use remote_audio::packet::Codec;
 use remote_audio::sender::Settings;
-use remote_audio::session::{self, End, Log, Result, Role, Session, Status, listen, resolve};
-use remote_audio::{CHANNELS, SAMPLE_RATE};
+use remote_audio::session::{self, End, LOG_NAME, Log, Result, Role, Session, Status, listen, resolve};
+use remote_audio::{CHANNELS, SAMPLE_RATE, mcp};
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
@@ -37,6 +37,9 @@ Sends the sound of one PC straight to another. Without options it opens a window
   ntj-remote-audio menu                         the same in text, for a PC where no window opens
   ntj-remote-audio window [--seconds N]         only opens the window, for tests
 
+  ntj-remote-audio mcp [--log FILE]             for debugging with an AI assistant: an MCP server on standard
+                                                input and output that only reads. See README.md
+
   Tests without sound devices:
       receive --simulate [--block N] [--wav FILE]
       send ADDRESS --tone HZ
@@ -49,6 +52,18 @@ In a command prompt of Windows, put \"start /wait\" before it to wait for the en
 
 fn main() -> ExitCode {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    // Before everything else: standard output carries only the protocol, and the console, the power settings and the
+    // sound of this PC must stay untouched. The pipes of the caller work also for a program with a window.
+    if arguments.first().is_some_and(|command| command == "mcp") {
+        return match serve_mcp(Options(arguments.split_off(1))) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                // Not eprintln, which panics when nobody can hear it.
+                let _ = writeln!(std::io::stderr(), "Error: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // A console that this program opened closes with it, so its last text needs a pause.
     let mut own_console = false;
     #[cfg(windows)]
@@ -102,6 +117,15 @@ fn run(arguments: &mut Vec<String>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn serve_mcp(mut options: Options) -> Result<()> {
+    let log = options.text("--log")?.map(PathBuf::from);
+    options.finish()?;
+    #[cfg(windows)]
+    remote_audio::windows::yield_to_sound();
+    mcp::Server::new(log).serve(std::io::stdin().lock(), std::io::stdout().lock())?;
+    Ok(())
 }
 
 /// Shows the window. If it cannot open or fails, the sound goes on, with text in a console.
@@ -271,8 +295,6 @@ fn runs_from_a_temporary_folder() -> bool {
     let folder = std::env::temp_dir().canonicalize();
     cfg!(windows) && matches!((program, folder), (Ok(program), Ok(folder)) if program.starts_with(&folder))
 }
-
-const LOG_NAME: &str = "ntj-remote-audio-log.txt";
 
 /// Shows the sound outputs and adds the chosen one to the arguments.
 fn ask_for_device(question: &str, arguments: &mut Vec<String>) {
