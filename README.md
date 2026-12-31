@@ -39,7 +39,8 @@ only the program: `claude mcp add ntj-remote-audio -- C:\path\to\ntj-remote-audi
 Limits:
 
 - It sees only this PC and only the user that runs it. "Running" is a guess from the age of the last message.
-- It reads the file of messages next to the program or in the temporary folder, whichever is newer, and at most its last 4 MB.
+- It reads the file of messages next to the program or in the temporary folder, whichever is newer, and at most its last 4 MB. An
+  answer says when something was left out.
 - Network and e-mail addresses, passwords and user names in paths are masked, and the saved address is only described. Names of sound
   devices are shown.
 - The simulation is not a measurement of your network, and the delay leaves out what the sound devices add. It uses one processor core

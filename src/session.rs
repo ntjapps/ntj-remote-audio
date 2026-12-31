@@ -450,7 +450,7 @@ impl Log {
 }
 
 /// State of the receiver, for the PC that plays.
-fn describe(link: Link) -> &'static str {
+pub(crate) fn describe(link: Link) -> &'static str {
     match link {
         Link::OutputStopped => "NO SOUND: the sound output has stopped",
         Link::NoPackets => "NO SOUND: nothing arrives from the sending PC",

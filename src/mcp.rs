@@ -17,13 +17,13 @@ use chrono::NaiveDate;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Write};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
-/// Versions of the protocol, the newest first.
-const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/// Versions of the protocol, the newest first. Not 2025-03-26: only that one demands several requests in one line.
+const PROTOCOLS: [&str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"];
 /// Longest request.
 const REQUEST_BYTES: u64 = 64 << 10;
 /// Longest answer of a tool.
@@ -48,6 +48,17 @@ pub struct Server {
 struct Found {
     place: &'static str,
     messages: text::Messages,
+}
+
+impl Found {
+    /// Tells when old messages were left out, so that "none" is not taken for "never".
+    fn note(&self) -> &'static str {
+        if self.messages.cut {
+            ". The file is large: only its last 4 MB were read, older messages are left out"
+        } else {
+            ""
+        }
+    }
 }
 
 impl Server {
@@ -96,6 +107,9 @@ impl Server {
         };
         // A notification gets no answer, whatever it is.
         let id = id?;
+        if !(id.is_string() || id.is_number()) {
+            return Some(failure(Value::Null, -32600, "the id must be a text or a number"));
+        }
         let parameters = request.get("params");
         let result = match method {
             "initialize" => {
@@ -198,13 +212,19 @@ impl Server {
             Err(error) => out.push(format!("Running: no sign of it. {error}")),
             Ok(found) => {
                 let lines = &found.messages.lines;
-                out.push(format!("Messages: {} ({} bytes)", found.place, found.messages.bytes));
+                out.push(format!("Messages: {} ({} bytes){}", found.place, found.messages.bytes, found.note()));
                 let last = lines.iter().rev().find_map(|line| text::parse(line).map(|parsed| (parsed.0, line)));
                 match last {
                     None => out.push("Running: unknown. The file has no message with a time".to_owned()),
                     Some((time, line)) => {
                         let age = seconds_since(time);
-                        out.push(if age <= QUIET_SECONDS {
+                        out.push(if text::message(line).starts_with("STOPPED") {
+                            format!("Running: no session. The last one stopped {} ago with an error", duration(age))
+                        } else if age < 0 {
+                            "Running: unknown. The last message is later than the clock of this PC: a file from \
+                             another PC, or a changed clock"
+                                .to_owned()
+                        } else if age <= QUIET_SECONDS {
                             format!("Running: probably. The last message is {} old", duration(age))
                         } else {
                             format!(
@@ -228,6 +248,18 @@ impl Server {
                 }
                 if has("FAULT") {
                     problems.push("the program had a fault in the last session".to_owned());
+                }
+                let mut newest = session.iter().rev().map(|line| text::message(line));
+                if let Some(bad) =
+                    newest.clone().find_map(text::state).and_then(|(good, state)| (!good).then_some(state))
+                {
+                    problems.push(format!("the last state of the sound was {bad}"));
+                }
+                if newest
+                    .find(|message| message.contains("Level here"))
+                    .is_some_and(|m| m.starts_with("NO SOUND DEVICE"))
+                {
+                    problems.push("the last status line says that this PC has no sound device to send from".to_owned());
                 }
                 let device = session.iter().rev().map(|line| text::message(line)).find(|message| {
                     message.starts_with("SOUND DEVICE FAILED") || message.starts_with("The sound device works")
@@ -260,44 +292,52 @@ impl Server {
         let wanted = arguments.get("contains").and_then(Value::as_str).unwrap_or_default().to_lowercase();
         let only_problems = arguments.get("problems_only").and_then(Value::as_bool).unwrap_or(false);
         let found = self.messages()?;
-        let matching = found
+        let matching: Vec<&String> = found
             .messages
             .lines
             .iter()
             .rev()
-            .filter(|line| (!only_problems || text::is_problem(line)) && line.to_lowercase().contains(&wanted));
+            .filter(|line| (!only_problems || text::is_problem(line)) && line.to_lowercase().contains(&wanted))
+            .take(count)
+            .collect();
         // The newest lines must fit, so count from the end.
         let mut size = 0;
         let mut lines: Vec<&str> = matching
-            .take(count)
+            .iter()
+            .map(|line| line.as_str())
             .take_while(|line| {
                 size += line.len() + 1;
-                size < OUTPUT_BYTES - 200
+                size < OUTPUT_BYTES - 500
             })
-            .map(String::as_str)
             .collect();
         lines.reverse();
         let age = found.messages.changed.and_then(|changed| SystemTime::now().duration_since(changed).ok());
         let age = age.map_or_else(|| "unknown".to_owned(), |age| duration(age.as_secs() as i64));
-        let head = format!("{} lines, {}, last written {age} ago", lines.len(), found.place);
+        let mut head = format!("{} lines, {}, last written {age} ago{}", lines.len(), found.place, found.note());
+        if lines.len() < matching.len() {
+            head += &format!("\n[truncated: {} older lines did not fit]", matching.len() - lines.len());
+        }
         Ok(format!("{head}\n{}", lines.join("\n")))
     }
 
     fn dropout_summary(&self, arguments: &Map<String, Value>) -> Answer {
         let date = arguments.get("date").and_then(Value::as_str);
-        if let Some(date) = date
-            && NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err()
-        {
-            return Err("date must be like 2026-01-31".to_owned());
-        }
+        // In the form of the file: 2026-1-5 would match no line, and look like a day without dropouts.
+        let date = match date.map(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d")) {
+            None => None,
+            Some(Ok(date)) => Some(date.format("%Y-%m-%d").to_string()),
+            Some(Err(_)) => return Err("date must be like 2026-01-31".to_owned()),
+        };
         let found = self.messages()?;
         let mut lines = &found.messages.lines[..];
         if arguments.get("last_session_only").and_then(Value::as_bool).unwrap_or(false) {
             let from = lines.iter().rposition(|line| text::session_start(text::message(line)).is_some());
             lines = &lines[from.unwrap_or(0)..];
         }
-        let wanted: Vec<&String> = lines.iter().filter(|line| date.is_none_or(|date| line.starts_with(date))).collect();
-        Ok(format!("Messages: {}; {} lines looked at\n{}", found.place, wanted.len(), dropouts(&wanted)))
+        let wanted: Vec<&String> =
+            lines.iter().filter(|line| date.as_ref().is_none_or(|date| line.starts_with(date))).collect();
+        let note = found.note();
+        Ok(format!("Messages: {}; {} lines looked at{note}\n{}", found.place, wanted.len(), dropouts(&wanted)))
     }
 
     fn last_session(&self) -> Answer {
@@ -309,7 +349,7 @@ impl Server {
             .rev()
             .find_map(|(at, line)| text::session_start(text::message(line)).map(|what| (at, what)));
         let Some((at, what)) = start else {
-            return Err("The file of messages shows no session: nothing was started".to_owned());
+            return Err(format!("The file of messages shows no start of a session{}", found.note()));
         };
         let session: Vec<&String> = lines[at..].iter().collect();
         let mut times = session.iter().filter_map(|line| text::parse(line).map(|parsed| parsed.0));
@@ -321,7 +361,8 @@ impl Server {
         }
         if let (Some(first), Some(last)) = (first, last) {
             let age = seconds_since(last);
-            let going = if age <= QUIET_SECONDS { ", probably still going" } else { "" };
+            let stopped = session.iter().any(|line| text::message(line).starts_with("STOPPED"));
+            let going = if !stopped && (0..=QUIET_SECONDS).contains(&age) { ", probably still going" } else { "" };
             out.push(format!(
                 "Started {first}, last message {last}: {}{going}",
                 duration((last - first).num_seconds())
@@ -343,7 +384,11 @@ impl Server {
 fn dropouts(lines: &[&String]) -> String {
     let dropped: Vec<&str> =
         lines.iter().map(|line| line.as_str()).filter(|line| text::message(line).starts_with("DROPOUT: ")).collect();
-    let count = |start: &str| lines.iter().filter(|line| text::message(line).starts_with(start)).count();
+    // Without the status lines: they repeat the state every 10 seconds.
+    let count = |start: &str| {
+        let messages = lines.iter().map(|line| text::message(line)).filter(|message| !text::is_status(message));
+        messages.filter(|message| text::without_sender(message).starts_with(start)).count()
+    };
     let mut causes = BTreeMap::new();
     let mut hours = BTreeMap::new();
     for line in &dropped {
@@ -409,7 +454,18 @@ fn kind_of_address(address: &str) -> String {
         return "none".to_owned();
     }
     let (host, port) = match address.rsplit_once(':') {
-        Some((host, port)) => (host, if port.parse() == Ok(DEFAULT_PORT) { ", usual port" } else { ", other port" }),
+        Some((host, port)) => {
+            // The program sends to IPv4 only.
+            if address.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_ok() || address.parse::<SocketAddrV6>().is_ok() {
+                return "IPv6: it does not work, the program needs an IPv4 address".to_owned();
+            }
+            let port = match port.parse::<u16>() {
+                Ok(DEFAULT_PORT) => ", usual port",
+                Ok(_) => ", other port",
+                Err(_) => ", with a port that is not valid",
+            };
+            (host, port)
+        }
         None => (address, ""),
     };
     let kind = match host.parse::<Ipv4Addr>() {
@@ -640,11 +696,11 @@ fn tools() -> Vec<Value> {
             "Plays sound through a simulated network and sound devices, to see which network faults become audible. \
              Offline: no socket and no sound device.",
             json!({
-                "seconds": number(5.0, 300.0, "Length of the sound, default 60"),
+                "seconds": number(10.0, 300.0, "Length of the sound, default 60"),
                 "loss_percent": number(0.0, 90.0, "Packets lost at random"),
                 "block_loss_percent": number(0.0, 50.0, "Whole capture blocks lost, as in a flooded network"),
                 "jitter_ms": number(0.0, 200.0, "Random delay of each packet, default 0.3"),
-                "stall_ms": number(0.0, 5000.0, "One stall in the middle; all is delivered after it"),
+                "stall_ms": number(0.0, 4000.0, "One stall in the middle; all is delivered after it"),
                 "hiccup_ms": number(0.0, 500.0, "From the 5th second, the start of every second is held back this long"),
                 "clock_difference_ppm": number(-500.0, 500.0, "Speed of the sender's sound device against the other"),
                 "capture_block": block("Samples per block of the capturing device, default 480 (10 ms)"),

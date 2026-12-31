@@ -84,7 +84,7 @@ fn all_tools() -> Vec<(&'static str, Value)> {
         ("last_session", json!({})),
         ("saved_settings", json!({})),
         ("explain_statistics", json!({ "topic": "states" })),
-        ("simulate_network", json!({ "seconds": 5 })),
+        ("simulate_network", json!({ "seconds": 10 })),
         ("version_info", json!({})),
     ]
 }
@@ -139,6 +139,7 @@ fn reads_the_messages_and_settings_without_changing_them() {
     // A filter must not tell what is hidden.
     calls.push(("recent_log", json!({ "contains": "swordfish" })));
     calls.push(("dropout_summary", json!({ "date": "2026-01-30" })));
+    calls.push(("dropout_summary", json!({ "date": "2026-1-31" })));
     let answers = call(&home.0, &log, &calls);
 
     for (text, failed) in &answers {
@@ -165,6 +166,7 @@ fn reads_the_messages_and_settings_without_changing_them() {
     assert!(text(9).starts_with("1 lines") && text(9).contains("SOUND DEVICE FAILED"), "{}", text(9));
     assert!(text(10).starts_with("0 lines"), "{}", text(10));
     assert!(text(11).contains("Dropouts: 0;"), "{}", text(11));
+    assert!(text(12).contains("Dropouts: 1;"), "{}", text(12));
 
     assert_eq!(std::fs::read_to_string(&log).unwrap(), messages);
     assert_eq!(std::fs::read_to_string(settings.join("settings.txt")).unwrap(), saved);
@@ -188,17 +190,46 @@ fn reads_what_the_program_itself_writes() {
 }
 
 #[test]
+fn status_tells_how_the_session_is_now() {
+    let home = Folder::new("stopped");
+    let log = home.0.join("messages.txt");
+    let calls = [("status", json!({})), ("last_session", json!({}))];
+    let now = chrono::Local::now().naive_local();
+    let write = |time: chrono::NaiveDateTime, message: &str| {
+        let time = time.format("%Y-%m-%d %H:%M:%S");
+        std::fs::write(&log, format!("{time}  Listening on port 47810\n{time}  {message}\n")).unwrap();
+        call(&home.0, &log, &calls)
+    };
+    let answers = write(now, "NO SOUND: nothing arrives from the sending PC");
+    assert!(answers[0].0.contains("Problem: the last state of the sound was NO SOUND: nothing"), "{}", answers[0].0);
+    let answers = write(now, "Sound PC: Sound arrives");
+    assert!(answers[0].0.contains("Consistency checks: nothing found"), "{}", answers[0].0);
+    let answers = write(now, "NO SOUND DEVICE. Level here below -60 dB, longest pause 9.0 ms");
+    assert!(answers[0].0.contains("has no sound device to send from"), "{}", answers[0].0);
+    let answers = write(now, "STOPPED: cannot listen");
+    assert!(answers[0].0.contains("Running: no session. The last one stopped"), "{}", answers[0].0);
+    assert!(!answers[1].0.contains("still going"), "{}", answers[1].0);
+    // The file of a PC in another time zone.
+    let answers = write(now + chrono::Duration::hours(3), "Sound arrives");
+    assert!(answers[0].0.contains("Running: unknown."), "{}", answers[0].0);
+    assert!(!answers[1].0.contains("still going"), "{}", answers[1].0);
+}
+
+#[test]
 fn keeps_only_the_end_of_a_very_large_file_and_of_a_long_answer() {
     let home = Folder::new("large");
     let log = home.0.join("messages.txt");
     let mut messages = "2026-01-31 08:00:00  the oldest line\n".to_owned();
     for n in 0..20_000 {
-        messages += &format!("2026-01-31 09:00:00  line {n} {}\n", "y".repeat(400));
+        messages += &format!("2026-01-31 09:00:00  line {n} {}\n", "y".repeat(600));
     }
     std::fs::write(&log, messages).unwrap();
     let calls = [("recent_log", json!({ "lines": 500 })), ("recent_log", json!({ "contains": "oldest" }))];
+    let calls: Vec<_> = calls.into_iter().chain([("dropout_summary", json!({}))]).collect();
     let answers = call(&home.0, &log, &calls);
     assert!(answers[0].0.len() <= 64 << 10);
+    assert!(answers[0].0.contains("older lines did not fit]") && answers[0].0.contains("y [line truncated]"));
+    assert!(answers.iter().all(|(text, _)| text.contains("only its last 4 MB were read")), "{:?}", answers[1]);
     assert!(answers[0].0.contains("line 19999 ") && !answers[0].0.contains("line 19000 "));
     assert!(answers[1].0.starts_with("0 lines"), "{:?}", answers[1]);
 }

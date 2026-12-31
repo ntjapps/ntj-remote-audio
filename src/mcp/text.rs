@@ -11,16 +11,34 @@ use std::time::SystemTime;
 const TAIL_BYTES: u64 = 4 << 20;
 /// Longest line that is kept.
 const LINE_CHARS: usize = 500;
-const SECRETS: [&str; 8] = ["password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "authorization"];
+/// Also as the end of a longer name, for example `api_key`.
+const SECRETS: [&str; 10] =
+    ["password", "passwd", "pwd", "passphrase", "secret", "token", "credential", "credentials", "key", "authorization"];
 
 /// Hides network addresses, e-mail addresses, passwords and keys, and the names of users in paths. `private` are more
 /// texts to hide, for example the saved name of the other PC.
 pub fn mask(line: &str, private: &[String]) -> String {
     let mut line = line.to_owned();
     for text in private {
-        line = line.replace(text, "[address]");
+        line = hide_name(&line, text);
     }
     hide_addresses(&hide_words_with_at(&hide_users(&hide_secrets(&line))))
+}
+
+/// Only whole words: a PC with the name `sound` must not change `sounds`.
+fn hide_name(line: &str, name: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut done = 0;
+    for (at, _) in line.match_indices(name) {
+        let end = at + name.len();
+        let inside = line[..at].ends_with(char::is_alphanumeric) || line[end..].starts_with(char::is_alphanumeric);
+        if !inside {
+            out += &line[done..at];
+            out += "[address]";
+            done = end;
+        }
+    }
+    out + &line[done..]
 }
 
 /// Everything after `password=`, `token:` and the like.
@@ -44,13 +62,18 @@ fn hide_secrets(line: &str) -> String {
 fn hide_users(line: &str) -> String {
     let mut line = line.to_owned();
     for marker in ["\\users\\", "/users/", "/home/"] {
-        let mut from = 0;
-        while let Some(found) = line.to_ascii_lowercase()[from..].find(marker) {
-            let start = from + found + marker.len();
-            let length = line[start..].find(['/', '\\']).unwrap_or(line.len() - start);
-            line.replace_range(start..start + length, "[user]");
-            from = start + "[user]".len();
+        // One pass, as a damaged file can hold a line of megabytes. The length stays the same in small letters.
+        let lower = line.to_ascii_lowercase();
+        let mut out = String::with_capacity(line.len());
+        let mut done = 0;
+        while let Some(found) = lower[done..].find(marker) {
+            let start = done + found + marker.len();
+            out += &line[done..start];
+            out += "[user]";
+            done = line[start..].find(['/', '\\']).map_or(line.len(), |length| start + length);
         }
+        out += &line[done..];
+        line = out;
     }
     line
 }
@@ -111,6 +134,8 @@ fn hide_address(word: &str) -> String {
 pub struct Messages {
     pub lines: Vec<String>,
     pub bytes: u64,
+    /// The file is longer than what was read.
+    pub cut: bool,
     pub changed: Option<SystemTime>,
 }
 
@@ -125,8 +150,16 @@ impl Messages {
         let text = String::from_utf8_lossy(&bytes);
         // The first line of a part of the file is only a part of a line.
         let lines = text.lines().skip(usize::from(skipped > 0));
-        let short = |line: &str| mask(line, private).chars().take(LINE_CHARS).collect();
-        Ok(Self { lines: lines.map(short).collect(), bytes: about.len(), changed: about.modified().ok() })
+        let short = |line: &str| {
+            let mut line = mask(line, private);
+            if let Some((end, _)) = line.char_indices().nth(LINE_CHARS) {
+                line.truncate(end);
+                line += " [line truncated]";
+            }
+            line
+        };
+        let lines = lines.map(short).collect();
+        Ok(Self { lines, bytes: about.len(), cut: skipped > 0, changed: about.modified().ok() })
     }
 }
 
@@ -139,6 +172,28 @@ pub fn parse(line: &str) -> Option<(NaiveDateTime, &str)> {
 /// The message of a line; a line without a time is a message as a whole.
 pub fn message(line: &str) -> &str {
     parse(line).map_or(line, |(_, message)| message)
+}
+
+/// The sending PC writes the state of the sound PC with this in front.
+pub fn without_sender(message: &str) -> &str {
+    message.strip_prefix("Sound PC: ").unwrap_or(message)
+}
+
+/// The line with numbers that comes every 10 seconds.
+pub fn is_status(message: &str) -> bool {
+    message.contains(" ms to spare, ") || message.contains("Level here ")
+}
+
+/// Whether the sound is good, and the words for it, if this message tells the state.
+pub fn state(message: &str) -> Option<(bool, &str)> {
+    let state = without_sender(message);
+    let state = if is_status(state) { state.split(". Level ").next()? } else { state };
+    let starts = |starts: &[&str]| starts.iter().any(|start| state.starts_with(start));
+    if starts(&["NO SOUND: ", "BAD SOUND: "]) {
+        Some((false, state))
+    } else {
+        starts(&["Sound arrives", "Starting", "Connected, but ", "ONLY A TEST "]).then_some((true, state))
+    }
 }
 
 /// Something went wrong.
@@ -155,7 +210,7 @@ pub fn is_problem(line: &str) -> bool {
         "The window does not work",
         "The check stopped",
     ];
-    let message = message(line).trim_start_matches("Sound PC: ");
+    let message = without_sender(message(line));
     PROBLEMS.iter().any(|start| message.starts_with(start)) || message.contains("does not work:")
 }
 
@@ -166,8 +221,9 @@ pub fn cause(message: &str) -> &'static str {
         ("packets came too late", "packets came too late"),
         ("nothing arrived;", "nothing arrived"),
         ("packets were lost in the network", "lost in the network"),
-        ("the sound PC missed", "told by the sound PC; its log has the cause"),
-        ("the sound device of this PC lost sound", "the sound device of this PC lost sound"),
+        // Without the word "sound": it is hidden if the other PC has that name.
+        ("PC missed", "told by the sound PC; its log has the cause"),
+        ("device of this PC lost", "the sound device of this PC lost sound"),
     ];
     CAUSES.iter().find(|(part, _)| message.contains(part)).map_or("other", |(_, name)| name)
 }
