@@ -17,6 +17,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
 opusic-c = "1.6"
 rtrb = "0.3"
+# For the MCP server.
+serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 # A second renderer, for PCs without OpenGL.

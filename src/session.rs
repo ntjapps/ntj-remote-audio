@@ -25,6 +25,9 @@ use std::time::{Duration, Instant};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
+/// Name of the file for messages.
+pub const LOG_NAME: &str = "ntj-remote-audio-log.txt";
+
 const STATUS_EVERY: Duration = Duration::from_secs(10);
 /// Without news from the watching thread for this long, nothing is known any more.
 const STALE: Duration = Duration::from_secs(2);
@@ -476,7 +479,7 @@ fn pieces(count: u64) -> String {
     if count == 1 { "1 piece".to_owned() } else { format!("{count} pieces") }
 }
 
-fn describe_dropout(cause: Cause, frames: u64, stopped: bool) -> String {
+pub(crate) fn describe_dropout(cause: Cause, frames: u64, stopped: bool) -> String {
     let cause = match cause {
         Cause::OutputPaused => "this PC paused",
         Cause::Late => "packets came too late; the sending PC or the network was slow",

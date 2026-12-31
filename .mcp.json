@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ntj-remote-audio": {
+      "command": "target/release/ntj-remote-audio",
+      "args": ["mcp"]
+    }
+  }
+}

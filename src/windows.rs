@@ -17,10 +17,10 @@ use windows::Win32::System::Console::{
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, GetCurrentProcess,
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
-    SetProcessInformation,
+    SetPriorityClass, SetProcessInformation,
 };
 use windows::core::w;
 
@@ -62,6 +62,12 @@ pub fn prepare_process() -> Vec<String> {
         problems.push(format!("Windows may slow this program down: {error}"));
     }
     problems
+}
+
+/// For work beside the sound, like the MCP server: a copy of this program that sends or plays goes first.
+pub fn yield_to_sound() {
+    // SAFETY: takes the handle of this process, which needs no closing, and a number. It fails without harm.
+    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
 }
 
 /// A click into a console window stops a program until a key is pressed, unless this is called.
